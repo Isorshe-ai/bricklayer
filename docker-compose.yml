@@ -1,0 +1,74 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: bricklayer
+      POSTGRES_USER: bricklayer
+      POSTGRES_PASSWORD: bricklayer
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bricklayer -d bricklayer"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  api:
+    build:
+      context: ./backend
+    environment:
+      PORT: 8080
+      DATABASE_URL: postgres://bricklayer:bricklayer@postgres:5432/bricklayer
+      BRICKLAYER_BOOTSTRAP_EMAIL: ${BRICKLAYER_BOOTSTRAP_EMAIL:-admin@bricklayer.local}
+      BRICKLAYER_BOOTSTRAP_PASSWORD: ${BRICKLAYER_BOOTSTRAP_PASSWORD:-bricklayer}
+      BRICKLAYER_COOKIE_SECURE: ${BRICKLAYER_COOKIE_SECURE:-false}
+      BRICKLAYER_APPROVER_PASSWORD: ${BRICKLAYER_APPROVER_PASSWORD:-approver}
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://localhost:8080/api/v1/health/ready >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ./web
+    ports:
+      - "5173:80"
+    depends_on:
+      - api
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1/ >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
+  agent:
+    build:
+      context: ./agent
+    profiles: ["agent"]
+    environment:
+      BRICKLAYER_CONTROL_PLANE: http://api:8080
+      BRICKLAYER_ENROLLMENT_TOKEN: ${BRICKLAYER_ENROLLMENT_TOKEN:-}
+      BRICKLAYER_AGENT_CREDENTIAL: /var/lib/bricklayer/agent.credential
+    volumes:
+      - agent-credential:/var/lib/bricklayer
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  agent-credential:

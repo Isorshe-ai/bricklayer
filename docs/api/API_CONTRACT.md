@@ -1,0 +1,241 @@
+# Bricklayer API Contract
+
+## 1. Conventions
+
+Base path: `/api/v1`  
+Format: JSON  
+Contract: OpenAPI 3.1  
+User authentication: secure browser session cookie  
+Agent authentication: dedicated agent credential  
+API clients: scoped, revocable tokens where enabled
+
+All protected endpoints must enforce authentication, organisation membership and resource-level authorisation.
+
+## 2. Response envelope
+
+Success:
+
+```json
+{
+  "data": {},
+  "meta": {
+    "request_id": "uuid"
+  }
+}
+```
+
+Error:
+
+```json
+{
+  "error": {
+    "code": "RESOURCE_NOT_FOUND",
+    "message": "The requested resource was not found.",
+    "details": {}
+  },
+  "meta": {
+    "request_id": "uuid"
+  }
+}
+```
+
+Pagination: `?page=1&page_size=25`. Enforce a maximum page size.
+
+## 3. Authentication and organisations
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/auth/login` | Authenticate |
+| POST | `/auth/logout` | End session |
+| GET | `/auth/me` | Current identity |
+| POST | `/organisations` | Create organisation |
+| GET | `/organisations` | List organisations |
+| GET | `/organisations/{id}` | Get organisation |
+| PATCH | `/organisations/{id}` | Update organisation |
+| GET | `/organisations/{id}/members` | List members |
+| POST | `/organisations/{id}/members` | Add/invite member |
+| PATCH | `/organisations/{id}/members/{memberId}` | Change role |
+
+## 4. Environments and inventory
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/environments` | List environments |
+| POST | `/environments` | Create environment |
+| GET | `/environments/{id}` | Get environment |
+| PATCH | `/environments/{id}` | Update environment |
+| GET | `/resources` | List resources |
+| GET | `/resources/{id}` | Resource detail |
+| POST | `/resources/ssh` | Register SSH resource |
+| POST | `/resources/{id}/discover` | Trigger discovery |
+| GET | `/resources/{id}/observations` | Resource observations |
+| GET | `/resources/{id}/relationships` | Resource relationships |
+
+## 5. Agent endpoints
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/agents/enrollment-tokens` | Create one-time token |
+| POST | `/agents/enroll` | Exchange enrollment token |
+| POST | `/agents/heartbeat` | Heartbeat |
+| POST | `/agents/observations` | Submit observations |
+| GET | `/agents/tasks` | Poll for tasks |
+| POST | `/agents/tasks/{id}/result` | Submit task result |
+| GET | `/agents` | List agents |
+
+Agent endpoints use agent-specific authentication. An agent must only access tasks assigned to its identity/resource.
+
+## 6. Policies and findings
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/baselines` | List baselines |
+| POST | `/baselines` | Create baseline |
+| GET | `/baselines/{id}` | Get baseline |
+| PATCH | `/baselines/{id}` | Update baseline |
+| GET | `/policies` | List policies |
+| POST | `/policies` | Create policy |
+| POST | `/policies/{id}/versions` | Publish policy version |
+| POST | `/policies/evaluate` | Trigger evaluation |
+| GET | `/findings` | List findings |
+| GET | `/findings/{id}` | Finding detail |
+| PATCH | `/findings/{id}` | Update status/assignment |
+| GET | `/findings/{id}/history` | Finding history |
+
+## 7. Remediation
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/findings/{id}/remediation-plans` | Create plan |
+| GET | `/remediation-plans` | List plans |
+| GET | `/remediation-plans/{id}` | Plan detail |
+| POST | `/remediation-plans/{id}/approve` | Approve |
+| POST | `/remediation-plans/{id}/reject` | Reject |
+| POST | `/remediation-plans/{id}/execute` | Queue execution |
+| GET | `/executions` | List executions |
+| GET | `/executions/{id}` | Execution detail |
+| GET | `/executions/{id}/verification` | Verification |
+
+Execution requires an `Idempotency-Key` header.
+
+## 8. Audit and dashboard
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/audit-events` | Query audit |
+| GET | `/dashboard/summary` | Dashboard summary |
+| GET | `/dashboard/activity` | Recent activity |
+| GET | `/health/live` | Liveness |
+| GET | `/health/ready` | Readiness |
+
+## 9. Example payloads
+
+### Create environment
+
+```json
+{
+  "name": "Production",
+  "slug": "production",
+  "environment_type": "production",
+  "description": "Production infrastructure"
+}
+```
+
+### Register SSH server
+
+```json
+{
+  "name": "app-server-01",
+  "environment_id": "environment-uuid",
+  "hostname": "app-server-01.example.internal",
+  "address": "10.0.0.10",
+  "port": 22,
+  "username": "bricklayer-discovery",
+  "credential_reference": "credential-uuid"
+}
+```
+
+The API accepts a credential reference, not plaintext private key material in the resource payload.
+
+### Agent observations
+
+```json
+{
+  "resource_identity": {
+    "machine_id": "machine-id",
+    "hostname": "app-server-01"
+  },
+  "agent_version": "0.1.0",
+  "observed_at": "2026-11-14T10:00:00Z",
+  "observations": [
+    {
+      "type": "system",
+      "key": "os",
+      "value": {
+        "name": "Ubuntu",
+        "version": "24.04"
+      }
+    },
+    {
+      "type": "hardware",
+      "key": "cpu_cores",
+      "value": 4
+    }
+  ]
+}
+```
+
+### Create remediation plan
+
+```json
+{
+  "adapter": "native",
+  "action_type": "ssh.disable_password_authentication",
+  "parameters": {
+    "target": "/etc/ssh/sshd_config",
+    "setting": "PasswordAuthentication",
+    "value": "no"
+  },
+  "expected_outcome": {
+    "setting": "PasswordAuthentication",
+    "value": "no"
+  }
+}
+```
+
+The action registry must validate the action schema, OS compatibility, permitted target and required service reload procedure.
+
+### Approve plan
+
+```json
+{
+  "plan_version": 1,
+  "comment": "Reviewed and approved."
+}
+```
+
+Approver identity is derived from the authenticated session, never trusted from the request body.
+
+### Execute plan
+
+Header: `Idempotency-Key: <unique-value>`
+
+```json
+{
+  "plan_version": 1
+}
+```
+
+Before queueing, verify approval, plan version, approval expiry, resource state, authorisation and execution policy.
+
+## 10. API security requirements
+
+- Validate request bodies and query parameters.
+- Apply request size limits.
+- Use consistent error codes.
+- Avoid leaking secrets in errors or logs.
+- Enforce organisation boundaries.
+- Rate-limit authentication and enrollment endpoints.
+- Use CSRF protection for cookie-authenticated state-changing browser requests.
+- Use idempotency for execution and enrollment operations.
+- Version breaking changes under a new API version.

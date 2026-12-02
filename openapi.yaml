@@ -1,0 +1,118 @@
+openapi: 3.1.0
+info:
+  title: Bricklayer API
+  version: 0.1.0
+servers:
+  - url: /api/v1
+paths:
+  /auth/login:
+    post:
+      responses:
+        "200": {description: Authenticated session created}
+        "401": {description: Invalid credentials}
+  /auth/logout:
+    post:
+      responses:
+        "200": {description: Session ended}
+  /auth/me:
+    get:
+      responses:
+        "200": {description: Current authenticated identity}
+        "401": {description: Authentication required}
+  /organisations:
+    get:
+      responses:
+        "200": {description: Organisation memberships}
+    post:
+      responses:
+        "201": {description: Organisation created}
+  /agents/enrollment-tokens:
+    post:
+      responses:
+        "201": {description: One-time agent enrollment token created}
+  /agents/enroll:
+    post:
+      responses:
+        "201": {description: Agent enrolled and credential issued}
+  /agents/heartbeat:
+    post:
+      responses:
+        "200": {description: Agent heartbeat accepted}
+  /agents/observations:
+    post:
+      responses:
+        "202": {description: Agent observations accepted}
+  /agents:
+    get:
+      responses:
+        "200": {description: Enrolled agents}
+  /baselines:
+    get:
+      responses:
+        "200": {description: Baselines}
+  /policies:
+    get:
+      responses:
+        "200": {description: Policies}
+  /discovery/ssh:
+    post:
+      responses:
+        "202": {description: SSH discovery job queued}
+  /discovery/jobs:
+    get:
+      responses:
+        "200": {description: Discovery jobs}
+  /health/live:
+    get:
+      responses:
+        "200":
+          description: API is live
+  /health/ready:
+    get:
+      responses:
+        "200":
+          description: API and PostgreSQL are ready
+        "503":
+          description: API or PostgreSQL is unavailable
+  /environments:
+    get:
+      responses:
+        "200": {description: Environments}
+    post:
+      responses:
+        "201": {description: Environment created}
+  /resources/ssh:
+    post:
+      requestBody:
+        required: true
+      responses:
+        "201": {description: SSH resource registered}
+  /resources:
+    get:
+      responses:
+        "200": {description: Resources}
+  /policies/evaluate:
+    post:
+      responses:
+        "201": {description: Policy evaluation created a finding}
+        "200": {description: Policy evaluation is compliant}
+  /findings:
+    get:
+      responses:
+        "200": {description: Findings}
+  /remediation-plans:
+    get:
+      responses:
+        "200": {description: Remediation plans}
+  /executions:
+    get:
+      responses:
+        "200": {description: Remediation executions}
+  /ansible/adapters:
+    get:
+      responses:
+        "200": {description: Registered Ansible adapters}
+  /audit-events:
+    get:
+      responses:
+        "200": {description: Audit events}

@@ -1,0 +1,9 @@
+#!/usr/bin/env sh
+set -eu
+
+cd "$(dirname "$0")/.."
+
+docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-bricklayer}" -d "${POSTGRES_DB:-bricklayer}" \
+  -f /docker-entrypoint-initdb.d/002_discovery.sql \
+  -f /docker-entrypoint-initdb.d/003_policies_baselines.sql \
+  -f /docker-entrypoint-initdb.d/004_remediation.sql
