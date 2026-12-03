@@ -25,6 +25,7 @@ type Baseline = { id:string; name:string; description:string; resource_type:stri
 type Evaluation = { results:Array<{kind:string;status:string}> }
 type RemediationPlan = { id:string; finding_id:string; resource_id:string; creator:string; adapter:string; action_type:string; status:string; plan_version:number; expires_at:string }
 type Execution = { id:string; plan_id:string; status:string; adapter:string; output:string }
+type AnsibleAdapter = { id:string; name:string; playbook_path:string; verification_playbook_path:string; runtime_path:string; timeout_seconds:number; active:boolean }
 type AuditEvent = { id:string; actor:string; action:string; target_type:string; target_id:string; correlation_id:string; metadata:unknown; created_at:string }
 
 const API = import.meta.env.VITE_API_URL || '/api/v1'
@@ -99,6 +100,13 @@ function App() {
   const [baselines,setBaselines] = useState<Baseline[]>([])
   const [plans,setPlans] = useState<RemediationPlan[]>([])
   const [executions,setExecutions] = useState<Execution[]>([])
+  const [ansibleAdapters,setAnsibleAdapters] = useState<AnsibleAdapter[]>([])
+  const [selectedAnsibleAdapter,setSelectedAnsibleAdapter] = useState('')
+  const [ansibleAdapterName,setAnsibleAdapterName] = useState('')
+  const [ansiblePlaybookPath,setAnsiblePlaybookPath] = useState('/opt/bricklayer/playbooks/ssh-disable-password-auth.yml')
+  const [ansibleVerificationPath,setAnsibleVerificationPath] = useState('/opt/bricklayer/playbooks/ssh-disable-password-auth.verify.yml')
+  const [ansibleRuntimePath,setAnsibleRuntimePath] = useState('')
+  const [ansibleTimeout,setAnsibleTimeout] = useState('300')
   const [auditEvents,setAuditEvents] = useState<AuditEvent[]>([])
   const [auditSearch,setAuditSearch] = useState('')
   const [executionKeys,setExecutionKeys] = useState<Record<string,string>>({})
@@ -132,7 +140,7 @@ function App() {
   }
 
   const refresh = async () => {
-    const [nextSummary,nextFindings,nextAgents,nextJobs,nextPolicies,nextBaselines,nextPlans,nextExecutions,nextEnvironments,nextAuditEvents] = await Promise.all([
+    const [nextSummary,nextFindings,nextAgents,nextJobs,nextPolicies,nextBaselines,nextPlans,nextExecutions,nextEnvironments,nextAuditEvents,nextAnsibleAdapters] = await Promise.all([
       api<Summary>('/dashboard/summary'),
       api<Finding[]>('/findings'),
       api<Agent[]>('/agents'),
@@ -143,9 +151,12 @@ function App() {
       api<Execution[]>('/executions'),
       api<Environment[]>('/environments'),
       api<AuditEvent[]>('/audit-events'),
+      api<AnsibleAdapter[]>('/ansible/adapters'),
     ])
     setSummary(nextSummary); setFindings(nextFindings); setAgents(nextAgents); setJobs(nextJobs); setPolicies(nextPolicies); setBaselines(nextBaselines); setPlans(nextPlans); setExecutions(nextExecutions)
     setAuditEvents(nextAuditEvents)
+    setAnsibleAdapters(nextAnsibleAdapters)
+    setSelectedAnsibleAdapter(current=>nextAnsibleAdapters.some(adapter=>adapter.id===current&&adapter.active)?current:(nextAnsibleAdapters.find(adapter=>adapter.active)?.id ?? ''))
     setEnvironments(nextEnvironments)
     setSelectedEnvironment(current=>nextEnvironments.some(environment=>environment.id===current)?current:(nextEnvironments[0]?.id ?? ''))
     await loadResources(resourcePage)
@@ -218,6 +229,7 @@ function App() {
       setMessage('Baseline state must be a non-empty JSON object with string values')
       return
     }
+
     try {
       await api<Baseline>('/baselines',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
         name:baselineName,
@@ -231,6 +243,22 @@ function App() {
       setMessage('Baseline created and included in resource evaluation')
       await refresh()
     } catch(error){setMessage(error instanceof Error?error.message:'Unable to create baseline')}
+  }
+
+  const registerAnsibleAdapter = async (event: React.FormEvent) => {
+    event.preventDefault()
+    try {
+    await api<AnsibleAdapter>('/ansible/adapters',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+      name:ansibleAdapterName,
+      playbook_path:ansiblePlaybookPath,
+      verification_playbook_path:ansibleVerificationPath,
+      runtime_path:ansibleRuntimePath,
+      timeout_seconds:Number(ansibleTimeout),
+    })})
+    setAnsibleAdapterName('')
+    setMessage('Ansible playbooks registered')
+    await refresh()
+    } catch(error){setMessage(error instanceof Error?error.message:'Unable to register Ansible playbooks')}
   }
 
   const createEnrollmentToken = async () => {
@@ -248,9 +276,13 @@ function App() {
     } catch(error){setMessage(error instanceof Error?error.message:'Unable to acknowledge finding')}
   }
 
-  const remediate = async (findingId:string) => {
+  const remediate = async (findingId:string,ansibleAdapterId?:string) => {
+    const ansible=Boolean(ansibleAdapterId)
     try {
-      const plan=await api<{id:string;plan_version:number}>(`/findings/${findingId}/remediation-plans`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({adapter:'native',action_type:'ssh.disable_password_authentication',parameters:{target:'/etc/ssh/sshd_config',setting:'PasswordAuthentication',value:'no'},expected_outcome:{setting:'PasswordAuthentication',value:'no'}})})
+      const payload=ansible
+        ?{adapter:'ansible',action_type:'ansible.playbook',parameters:{adapter_id:ansibleAdapterId},expected_outcome:{value:'no'}}
+        :{adapter:'native',action_type:'ssh.disable_password_authentication',parameters:{target:'/etc/ssh/sshd_config',setting:'PasswordAuthentication',value:'no'},expected_outcome:{setting:'PasswordAuthentication',value:'no'}}
+      const plan=await api<{id:string;plan_version:number}>(`/findings/${findingId}/remediation-plans`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})
       setMessage(`Remediation plan ${plan.id} created. Approve it in a separate approver session, then execute it.`)
       await refresh()
     } catch(error){setMessage(error instanceof Error?error.message:'Remediation failed')}
@@ -282,6 +314,8 @@ function App() {
     {title:'Resources by operating system',items:summary.resources_by_os},
     {title:'Resources by discovery method',items:summary.resources_by_discovery_method},
   ]
+  const activeAnsibleAdapters=ansibleAdapters.filter(adapter=>adapter.active)
+  const canCreateRemediation=['owner','administrator','operator','admin'].includes(authUser?.role ?? '')
   const auditQuery=auditSearch.trim().toLowerCase()
   const visibleAuditEvents=auditEvents.filter(event=>!auditQuery||
     [event.actor,event.action,event.target_type,event.target_id,event.correlation_id,formatObservation(event.metadata)]
@@ -416,10 +450,24 @@ function App() {
             <div className="panel-title"><div><p className="eyebrow">Execution history</p><h2>Executions</h2></div></div>
             {executions.length===0?<p className="empty">No executions.</p>:executions.map(execution=><div className="resource" key={execution.id}><div><strong>{execution.status}</strong><small>{execution.adapter} · {execution.output}</small></div></div>)}
           </article>
+          {(authUser.role==='owner'||authUser.role==='administrator'||authUser.role==='admin')&&<article className="panel">
+            <div className="panel-title"><div><p className="eyebrow">Optional integration</p><h2>Ansible playbooks</h2></div></div>
+            <form onSubmit={registerAnsibleAdapter}>
+              <label>Adapter name<input value={ansibleAdapterName} onChange={event=>setAnsibleAdapterName(event.target.value)} placeholder="SSH hardening" required /></label>
+              <label>Remediation playbook path<input value={ansiblePlaybookPath} onChange={event=>setAnsiblePlaybookPath(event.target.value)} required /></label>
+              <label>Verification playbook path<input value={ansibleVerificationPath} onChange={event=>setAnsibleVerificationPath(event.target.value)} required /></label>
+              <label>Runtime path (optional)<input value={ansibleRuntimePath} onChange={event=>setAnsibleRuntimePath(event.target.value)} placeholder="Use detected ansible-playbook" /></label>
+              <label>Timeout (seconds)<input type="number" min="1" max="3600" value={ansibleTimeout} onChange={event=>setAnsibleTimeout(event.target.value)} required /></label>
+              <small>Only playbooks under the configured registry directory are allowed. Each remediation needs a separate verifier.</small>
+              <button className="primary" type="submit">Register playbooks</button>
+            </form>
+            {ansibleAdapters.length===0?<p className="empty">No Ansible adapters registered.</p>:ansibleAdapters.map(adapter=><div className="resource" key={adapter.id}><div><strong>{adapter.name}</strong><small>{adapter.active?'active':'inactive'} · {adapter.timeout_seconds}s · {adapter.runtime_path}</small></div></div>)}
+          </article>}
         </section>
         <section className="panel findings" id="findings">
           <div className="panel-title"><div><p className="eyebrow">Security posture</p><h2>Findings</h2></div></div>
-          {findings.length===0?<p className="empty">No active findings.</p>:findings.map(finding=><div className="finding" key={finding.id}><span className={`severity ${finding.severity}`}>{finding.severity}</span><div><strong>{finding.title}</strong><small>{finding.status} · {finding.category || 'security'} · {finding.evidence?.observed ?? 'evidence available'}</small></div>{finding.status==='active'&&<button onClick={()=>acknowledgeFinding(finding.id)}>Acknowledge</button>}{['active','acknowledged','in_progress'].includes(finding.status)&&finding.evidence?.setting==='PasswordAuthentication'&&finding.evidence?.expected==='no'&&<button onClick={()=>remediate(finding.id)}>Create remediation plan</button>}</div>)}
+          {activeAnsibleAdapters.length>0&&<label>Ansible adapter<select value={selectedAnsibleAdapter} onChange={event=>setSelectedAnsibleAdapter(event.target.value)}>{activeAnsibleAdapters.map(adapter=><option key={adapter.id} value={adapter.id}>{adapter.name}</option>)}</select></label>}
+          {findings.length===0?<p className="empty">No active findings.</p>:findings.map(finding=><div className="finding" key={finding.id}><span className={`severity ${finding.severity}`}>{finding.severity}</span><div><strong>{finding.title}</strong><small>{finding.status} · {finding.category || 'security'} · {finding.evidence?.observed ?? 'evidence available'}</small></div>{finding.status==='active'&&<button onClick={()=>acknowledgeFinding(finding.id)}>Acknowledge</button>}{canCreateRemediation&&['active','acknowledged','in_progress'].includes(finding.status)&&finding.evidence?.setting==='PasswordAuthentication'&&finding.evidence?.expected==='no'&&<><button onClick={()=>remediate(finding.id)}>Create native plan</button>{activeAnsibleAdapters.length>0&&<button onClick={()=>remediate(finding.id,selectedAnsibleAdapter)}>Create Ansible plan</button>}</>}</div>)}
         </section>
         <section className="panel findings">
           <div className="panel-title"><div><p className="eyebrow">Discovery queue</p><h2>Jobs</h2></div></div>

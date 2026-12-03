@@ -28,8 +28,12 @@ services:
       BRICKLAYER_COOKIE_SECURE: ${BRICKLAYER_COOKIE_SECURE:-false}
       BRICKLAYER_APPROVER_PASSWORD: "${BRICKLAYER_APPROVER_PASSWORD:?Set_BRICKLAYER_APPROVER_PASSWORD_in_.env}"
       BRICKLAYER_ALLOWED_ORIGINS: "${BRICKLAYER_ALLOWED_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}"
+      BRICKLAYER_ANSIBLE_PLAYBOOK_ROOT: /opt/bricklayer/playbooks
     ports:
       - "127.0.0.1:${BRICKLAYER_API_PORT:-8080}:8080"
+    volumes:
+      - ./ansible/playbooks:/opt/bricklayer/playbooks:ro
+      - ./ansible/ssh:/home/bricklayer/.ssh:ro
     depends_on:
       postgres:
         condition: service_healthy

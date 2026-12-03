@@ -106,6 +106,8 @@ Agent endpoints use agent-specific authentication. An agent must only access tas
 
 | Method | Path | Purpose |
 |---|---|---|
+| GET | `/ansible/adapters` | List organisation-scoped Ansible adapters |
+| POST | `/ansible/adapters` | Register administrator-managed remediation and verifier playbooks |
 | POST | `/findings/{id}/remediation-plans` | Create plan |
 | GET | `/remediation-plans` | List plans |
 | GET | `/remediation-plans/{id}` | Plan detail |
@@ -117,6 +119,8 @@ Agent endpoints use agent-specific authentication. An agent must only access tas
 | GET | `/executions/{id}/verification` | Verification |
 
 Execution requires an `Idempotency-Key` header.
+
+Registering an Ansible adapter requires the owner or administrator role and paths to both playbooks under the configured playbook registry. The API validates the runtime and playbook files. An Ansible plan request supplies the registered `adapter_id`; the control plane snapshots the runtime and playbook digests into the plan. Execution requires approval by a different user, checks that snapshot again, resolves the target from the resource's IP or hostname, and returns only after remediation and verification complete (or time out). Raw process output is not returned or stored.
 
 ## 8. Audit and dashboard
 
@@ -233,6 +237,20 @@ The action registry must validate the action schema, OS compatibility, permitted
   "comment": "Reviewed and approved."
 }
 ```
+
+### Register Ansible adapter
+
+```json
+{
+  "name": "SSH hardening",
+  "playbook_path": "/opt/bricklayer/playbooks/ssh-disable-password-auth.yml",
+  "verification_playbook_path": "/opt/bricklayer/playbooks/ssh-disable-password-auth.verify.yml",
+  "runtime_path": "",
+  "timeout_seconds": 300
+}
+```
+
+Both playbooks must be administrator-managed files in the read-only registry. The verification playbook receives the approved `expected_outcome` as the `bricklayer_expected_outcome` Ansible variable and must assert it; a zero exit status is treated as passed verification, but Bricklayer does not independently inspect the target.
 
 Approver identity is derived from the authenticated session, never trusted from the request body.
 

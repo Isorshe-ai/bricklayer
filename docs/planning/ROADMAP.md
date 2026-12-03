@@ -91,16 +91,16 @@ Exit: an intentional configuration change generates a finding with evidence.
 Exit: a finding can be corrected through an approved and verified native action.
 
 ### M6 — Ansible adapter
-- [ ] Runtime detection.
-- [ ] Controlled playbook registry.
-- [ ] Target mapping validation.
-- [ ] Process invocation.
-- [ ] Output capture and timeout.
-- [ ] Verification integration.
-- [ ] Failure handling.
-- [ ] Documentation and tests.
+- [x] Runtime detection.
+- [x] Controlled playbook registry.
+- [x] Target mapping validation.
+- [x] Process invocation.
+- [x] Output capture and timeout.
+- [x] Verification integration.
+- [x] Failure handling.
+- [x] Documentation and tests.
 
-Exit: Ansible can execute approved plans through the same orchestration lifecycle.
+Exit: Ansible can execute approved plans through the same orchestration lifecycle. Execution is synchronous in the API request; crash recovery and independent verification remain follow-up hardening.
 
 ### M7 — Public MVP hardening
 - [ ] Security review.

@@ -101,6 +101,7 @@ type Execution struct {
 	ID             string     `json:"id"`
 	PlanID         string     `json:"plan_id"`
 	Status         string     `json:"status"`
+	Adapter        string     `json:"adapter"`
 	IdempotencyKey string     `json:"idempotency_key"`
 	StartedAt      time.Time  `json:"started_at"`
 	CompletedAt    *time.Time `json:"completed_at,omitempty"`
@@ -458,8 +459,14 @@ func validateRemediationPlan(plan Plan) error {
 		}
 	}
 	if plan.Adapter == "ansible" {
-		if fmtString(plan.Parameters["playbook"]) == "" {
-			return fmt.Errorf("Ansible plan requires a registered playbook")
+		if plan.ActionType != "ansible.playbook" {
+			return fmt.Errorf("unsupported Ansible action")
+		}
+		if err := validateAnsiblePlanSnapshot(plan.Parameters); err != nil {
+			return err
+		}
+		if err := validateAnsibleExpectedOutcome(plan.ExpectedOutcome); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -531,7 +538,7 @@ func main() {
 		switch r.Method {
 		case http.MethodGet:
 			rows, err := s.db.Query(r.Context(),
-				`SELECT id::text,name,playbook_path,COALESCE(runtime_path,''),timeout_seconds,active
+				`SELECT id::text,name,playbook_path,verification_playbook_path,COALESCE(runtime_path,''),timeout_seconds,active
 				 FROM ansible_adapters WHERE organisation_id=$1 ORDER BY name`,
 				user.OrganisationID)
 			if err != nil {
@@ -540,19 +547,26 @@ func main() {
 			}
 			defer rows.Close()
 			type Adapter struct {
-				ID             string `json:"id"`
-				Name           string `json:"name"`
-				PlaybookPath   string `json:"playbook_path"`
-				RuntimePath    string `json:"runtime_path"`
-				TimeoutSeconds int    `json:"timeout_seconds"`
-				Active         bool   `json:"active"`
+				ID                       string `json:"id"`
+				Name                     string `json:"name"`
+				PlaybookPath             string `json:"playbook_path"`
+				VerificationPlaybookPath string `json:"verification_playbook_path"`
+				RuntimePath              string `json:"runtime_path"`
+				TimeoutSeconds           int    `json:"timeout_seconds"`
+				Active                   bool   `json:"active"`
 			}
 			out := make([]Adapter, 0)
 			for rows.Next() {
 				var adapter Adapter
-				if err := rows.Scan(&adapter.ID, &adapter.Name, &adapter.PlaybookPath, &adapter.RuntimePath, &adapter.TimeoutSeconds, &adapter.Active); err == nil {
-					out = append(out, adapter)
+				if err := rows.Scan(&adapter.ID, &adapter.Name, &adapter.PlaybookPath, &adapter.VerificationPlaybookPath, &adapter.RuntimePath, &adapter.TimeoutSeconds, &adapter.Active); err != nil {
+					writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to read Ansible adapters.", nil)
+					return
 				}
+				out = append(out, adapter)
+			}
+			if err := rows.Err(); err != nil {
+				writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to read Ansible adapters.", nil)
+				return
 			}
 			writeJSON(w, r, http.StatusOK, out)
 		case http.MethodPost:
@@ -561,35 +575,59 @@ func main() {
 				return
 			}
 			var payload struct {
-				Name           string `json:"name"`
-				PlaybookPath   string `json:"playbook_path"`
-				RuntimePath    string `json:"runtime_path"`
-				TimeoutSeconds int    `json:"timeout_seconds"`
+				Name                     string `json:"name"`
+				PlaybookPath             string `json:"playbook_path"`
+				VerificationPlaybookPath string `json:"verification_playbook_path"`
+				RuntimePath              string `json:"runtime_path"`
+				TimeoutSeconds           int    `json:"timeout_seconds"`
 			}
 			if !decode(w, r, &payload) {
 				return
 			}
 			payload.Name = strings.TrimSpace(payload.Name)
 			payload.PlaybookPath = strings.TrimSpace(payload.PlaybookPath)
-			if payload.Name == "" || payload.PlaybookPath == "" {
-				writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "Name and playbook path are required.", nil)
+			payload.VerificationPlaybookPath = strings.TrimSpace(payload.VerificationPlaybookPath)
+			if payload.Name == "" || payload.PlaybookPath == "" || payload.VerificationPlaybookPath == "" {
+				writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "Name, remediation playbook, and verification playbook are required.", nil)
 				return
 			}
-			if payload.TimeoutSeconds <= 0 || payload.TimeoutSeconds > 3600 {
+			remediationPath, _, verificationPath, _, err := resolveAnsibleAdapterPlaybooks(
+				ansiblePlaybookRoot(), payload.PlaybookPath, payload.VerificationPlaybookPath)
+			if err != nil {
+				writeError(w, r, http.StatusBadRequest, "INVALID_PLAYBOOKS", err.Error(), nil)
+				return
+			}
+			runtimePath, err := resolveAnsibleRuntime(strings.TrimSpace(payload.RuntimePath))
+			if err != nil {
+				writeError(w, r, http.StatusServiceUnavailable, "ANSIBLE_RUNTIME_UNAVAILABLE", err.Error(), nil)
+				return
+			}
+			if payload.TimeoutSeconds == 0 {
 				payload.TimeoutSeconds = 300
 			}
+			if payload.TimeoutSeconds < 1 || payload.TimeoutSeconds > 3600 {
+				writeError(w, r, http.StatusBadRequest, "INVALID_TIMEOUT", "Timeout must be between 1 and 3600 seconds.", nil)
+				return
+			}
 			adapterID := id("ansible")
-			_, err := s.db.Exec(r.Context(),
-				`INSERT INTO ansible_adapters (id,organisation_id,name,playbook_path,runtime_path,timeout_seconds)
-				 VALUES ($1,$2,$3,$4,$5,$6)
-				 ON CONFLICT (organisation_id,name) DO UPDATE SET playbook_path=EXCLUDED.playbook_path,runtime_path=EXCLUDED.runtime_path,timeout_seconds=EXCLUDED.timeout_seconds,active=true`,
-				adapterID, user.OrganisationID, payload.Name, payload.PlaybookPath, payload.RuntimePath, payload.TimeoutSeconds)
+			err = s.db.QueryRow(r.Context(),
+				`INSERT INTO ansible_adapters (id,organisation_id,name,playbook_path,verification_playbook_path,runtime_path,timeout_seconds)
+				 VALUES ($1,$2,$3,$4,$5,$6,$7)
+				 ON CONFLICT (organisation_id,name) DO UPDATE SET playbook_path=EXCLUDED.playbook_path,
+				 verification_playbook_path=EXCLUDED.verification_playbook_path,runtime_path=EXCLUDED.runtime_path,
+				 timeout_seconds=EXCLUDED.timeout_seconds,active=true
+				 RETURNING id::text`,
+				adapterID, user.OrganisationID, payload.Name, remediationPath, verificationPath, runtimePath, payload.TimeoutSeconds).Scan(&adapterID)
 			if err != nil {
 				writeError(w, r, http.StatusConflict, "ADAPTER_REGISTER_FAILED", "Unable to register Ansible adapter.", nil)
 				return
 			}
 			s.auditEvent(user.Email, "ansible.adapter_registered", "ansible_adapter", adapterID, requestID(r), map[string]string{"name": payload.Name})
-			writeJSON(w, r, http.StatusCreated, map[string]interface{}{"id": adapterID, "name": payload.Name, "playbook_path": payload.PlaybookPath, "active": true})
+			writeJSON(w, r, http.StatusCreated, map[string]interface{}{
+				"id": adapterID, "name": payload.Name, "playbook_path": remediationPath,
+				"verification_playbook_path": verificationPath, "runtime_path": runtimePath,
+				"timeout_seconds": payload.TimeoutSeconds, "active": true,
+			})
 		default:
 			writeError(w, r, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Method not allowed.", nil)
 		}
@@ -1659,6 +1697,19 @@ func main() {
 				return
 			}
 			p := Plan{ID: id("plan"), FindingID: fid, ResourceID: f.ResourceID, Adapter: payload.Adapter, ActionType: payload.ActionType, Parameters: payload.Parameters, ExpectedOutcome: payload.ExpectedOutcome, Version: s.nextPlan, Status: "awaiting_approval", Creator: user.Email, ExpiresAt: time.Now().UTC().Add(24 * time.Hour)}
+			if p.Adapter == "ansible" {
+				adapterID := fmtString(payload.Parameters["adapter_id"])
+				parameters, err := s.prepareAnsiblePlanParameters(r.Context(), user.OrganisationID, adapterID)
+				if errors.Is(err, errAnsibleAdapterNotFound) {
+					writeError(w, r, http.StatusNotFound, "ANSIBLE_ADAPTER_NOT_FOUND", "An active registered Ansible adapter is required.", nil)
+					return
+				}
+				if err != nil {
+					writeError(w, r, http.StatusConflict, "ANSIBLE_ADAPTER_UNAVAILABLE", "The registered Ansible adapter could not be prepared for approval.", nil)
+					return
+				}
+				p.Parameters = parameters
+			}
 			if err := validateRemediationPlan(p); err != nil {
 				writeError(w, r, http.StatusBadRequest, "INVALID_ACTION", err.Error(), nil)
 				return
@@ -1906,6 +1957,10 @@ func main() {
 				writeError(w, r, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Method not allowed.", nil)
 				return
 			}
+			if user.Role != "owner" && user.Role != "administrator" && user.Role != "operator" && user.Role != "admin" {
+				writeError(w, r, http.StatusForbidden, "FORBIDDEN", "Operator role or higher is required.", nil)
+				return
+			}
 			if p.Status == "rejected" {
 				writeError(w, r, http.StatusConflict, "PLAN_REJECTED", "A rejected plan cannot execute.", nil)
 				return
@@ -1931,6 +1986,30 @@ func main() {
 			key := r.Header.Get("Idempotency-Key")
 			if key == "" {
 				writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "Idempotency-Key header is required.", nil)
+				return
+			}
+			if p.Adapter == "ansible" {
+				execution, err := s.executeAnsibleApprovedPlan(
+					r.Context(), user.OrganisationID, user.ID, pid, key, requestID(r),
+				)
+				switch {
+				case errors.Is(err, errApprovalRequired):
+					writeError(w, r, http.StatusConflict, "APPROVAL_REQUIRED", "A current separate approval is required.", nil)
+				case errors.Is(err, errIdempotencyKeyConflict):
+					writeError(w, r, http.StatusConflict, "IDEMPOTENCY_KEY_CONFLICT", "The idempotency key was already used for a different plan.", nil)
+				case errors.Is(err, errResourceBusy):
+					writeError(w, r, http.StatusConflict, "RESOURCE_BUSY", "Another remediation task is already pending for this resource.", nil)
+				case errors.Is(err, errAnsiblePlanChanged):
+					writeError(w, r, http.StatusConflict, "PLAN_CHANGED", "The registered playbook changed after approval. Create and approve a new plan.", nil)
+				case errors.Is(err, errAdapterUnavailable):
+					writeError(w, r, http.StatusServiceUnavailable, "ADAPTER_UNAVAILABLE", "The registered Ansible runtime or playbooks are unavailable.", nil)
+				case errors.Is(err, pgx.ErrNoRows):
+					writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "Plan or target resource not found.", nil)
+				case err != nil:
+					writeError(w, r, http.StatusInternalServerError, "ANSIBLE_EXECUTION_ERROR", "Unable to execute the approved Ansible plan.", nil)
+				default:
+					writeJSON(w, r, http.StatusOK, execution)
+				}
 				return
 			}
 			execution, err := s.enqueueRemediationTask(r.Context(), user.OrganisationID, user.ID, pid, key, requestID(r))

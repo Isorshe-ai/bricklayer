@@ -7,7 +7,7 @@
 
 Bricklayer is an open-source, self-hosted control plane for infrastructure inventory, security posture, and controlled operations. This repository contains an early working implementation and the product/engineering specifications.
 
-> **Warning:** This is an early development build, not production-ready. SSH discovery supports fixed, read-only Linux inventory commands and requires a separately supplied, verified host key. Native remediation is limited to one reviewed SSH setting and requires a separately approved plan plus a recently active agent running on the managed Linux host. Test it in a disposable environment first.
+> **Warning:** This is an early development build, not production-ready. SSH discovery supports fixed, read-only Linux inventory commands and requires a separately supplied, verified host key. Native remediation is limited to one reviewed SSH setting and requires a separately approved plan plus a recently active agent running on the managed Linux host. Optional Ansible remediation runs registered playbooks from the control-plane container and also requires separate approval. Test either remediation path in a disposable environment first.
 
 ## Run locally
 
@@ -86,7 +86,9 @@ The control plane provides:
 - Typed, expiring agent tasks for execution
 - Execution and verification records
 
-The only native action is `ssh.disable_password_authentication`. The agent requires Linux and root privileges, supports either a simple `sshd_config` or the standard `/etc/ssh/sshd_config.d/*.conf` include, and refuses unsupported includes, `Match` directives, or unsafe drop-ins. It backs up any existing file it edits, validates with `sshd -t`, reloads the SSH service, and verifies with `sshd -T`; failed validation/reload restores the previous file state. Unsupported systems/configurations fail without reporting success. Ansible execution is not implemented.
+The only native action is `ssh.disable_password_authentication`. The agent requires Linux and root privileges, supports either a simple `sshd_config` or the standard `/etc/ssh/sshd_config.d/*.conf` include, and refuses unsupported includes, `Match` directives, or unsafe drop-ins. It backs up any existing file it edits, validates with `sshd -t`, reloads the SSH service, and verifies with `sshd -T`; failed validation/reload restores the previous file state. Unsupported systems/configurations fail without reporting success.
+
+An optional Ansible adapter is available when the API image is built with its included `ansible-core` runtime. An owner or administrator registers separate remediation and verification playbook paths under `ansible/playbooks` in the Remediation UI. Playbooks are mounted read-only, hashed into the approved plan, and checked again before execution. If managed hosts require SSH credentials, configure the mounted `ansible/ssh` directory with a private key, `known_hosts`, and (if needed) SSH config; keep private keys untracked and restrict their file permissions. Ensure the container's `bricklayer` user can read the mounted key without making it broadly readable; ownership mapping differs between Linux and Docker Desktop. Host-key checking is enabled. Verification playbooks receive `bricklayer_expected_outcome` and must assert the expected state; a successful verifier exit is recorded as passed, but the control plane does not independently inspect the host. Ansible runs synchronously in the API request, so execution may take up to its configured timeout (300 seconds by default, at most one hour).
 
 Do not grant the agent root access on production machines until you have reviewed its code and tested the action, backup, reload, and recovery procedure in a disposable environment. A task failure or verification failure does not resolve its finding.
 
