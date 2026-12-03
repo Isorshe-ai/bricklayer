@@ -39,6 +39,27 @@ curl -fsS -H "X-Agent-Credential: $credential" -H 'Content-Type: application/jso
   -d '{"observations":[{"type":"security","key":"PasswordAuthentication","value":"yes"},{"type":"security","key":"ClientAliveInterval","value":"30"}]}' \
   "$api/api/v1/agents/observations" >/dev/null
 
+inventory_page="$(curl -fsS -b "$owner_cookie" \
+  "$api/api/v1/resources?page=1&page_size=1&search=integration-server&environment_id=$integration_environment_id&status=healthy")"
+printf '%s' "$inventory_page" | EXPECTED_RESOURCE="$resource_id" python3 -c '
+import json,os,sys
+page=json.load(sys.stdin)["data"]
+assert page["total"] == 1 and page["page"] == 1 and page["page_size"] == 1
+resource=page["items"][0]
+assert resource["id"] == os.environ["EXPECTED_RESOURCE"]
+assert resource["environment_name"].startswith("Integration ")
+assert resource["discovery_method"] == "agent"
+'
+invalid_page_status="$(curl -sS -o /dev/null -w '%{http_code}' -b "$owner_cookie" "$api/api/v1/resources?page=0")"
+if [ "$invalid_page_status" != "400" ]; then
+  printf 'invalid resource pagination returned HTTP %s\n' "$invalid_page_status" >&2
+  exit 1
+fi
+resource_detail="$(curl -fsS -b "$owner_cookie" "$api/api/v1/resources/$resource_id")"
+printf '%s' "$resource_detail" | EXPECTED_RESOURCE="$resource_id" python3 -c 'import json,os,sys; resource=json.load(sys.stdin)["data"]; assert resource["id"]==os.environ["EXPECTED_RESOURCE"] and resource["environment_name"].startswith("Integration ")'
+resource_observations="$(curl -fsS -b "$owner_cookie" "$api/api/v1/resources/$resource_id/observations")"
+printf '%s' "$resource_observations" | python3 -c 'import json,sys; observations=json.load(sys.stdin)["data"]; assert any(o["key"]=="ClientAliveInterval" and o["value"]=="30" for o in observations)'
+
 curl -fsS -b "$owner_cookie" -H 'Content-Type: application/json' \
   -d '{"resource_id":"'"$resource_id"'","policy_id":"00000000-0000-0000-0000-000000000101"}' \
   "$api/api/v1/policies/evaluate" >/dev/null

@@ -51,14 +51,14 @@ Exit: users can securely manage an organisation and its environments.
 Exit: both onboarding methods discover supported Linux servers.
 
 ### M3 — Inventory
-- [ ] Resource list/detail APIs.
-- [ ] Observation queries.
+- [x] Resource list/detail APIs.
+- [x] Observation queries.
 - [ ] Resource relationships.
 - [ ] Dashboard summary.
-- [ ] Inventory UI.
-- [ ] Resource detail tabs.
-- [ ] Search, filtering and pagination.
-- [ ] Stale discovery indicators.
+- [x] Inventory UI.
+- [x] Resource detail tabs.
+- [x] Search, filtering and pagination.
+- [x] Stale discovery indicators.
 
 Exit: operators can inspect infrastructure state across environments.
 

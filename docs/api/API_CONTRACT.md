@@ -39,7 +39,7 @@ Error:
 }
 ```
 
-Pagination: `?page=1&page_size=25`. Enforce a maximum page size.
+Pagination: `?page=1&page_size=25`. Resource listing defaults to 25 and enforces a maximum page size of 100.
 
 ## 3. Authentication and organisations
 
@@ -64,12 +64,14 @@ Pagination: `?page=1&page_size=25`. Enforce a maximum page size.
 | POST | `/environments` | Create environment |
 | GET | `/environments/{id}` | Get environment |
 | PATCH | `/environments/{id}` | Update environment |
-| GET | `/resources` | List resources |
-| GET | `/resources/{id}` | Resource detail |
+| GET | `/resources` | Search and filter resources with pagination |
+| GET | `/resources/{id}` | Resource detail including environment and latest OS observation |
 | POST | `/discovery/ssh` | Connect to a host and run fixed, read-only SSH discovery |
 | POST | `/resources/{id}/discover` | Trigger discovery |
 | GET | `/resources/{id}/observations` | Resource observations |
 | GET | `/resources/{id}/relationships` | Resource relationships |
+
+`GET /resources` accepts `search` (name, hostname, or address), `environment_id`, and `status` filters. Its `data` contains `items`, `total`, `page`, and `page_size`. Each item includes its environment, discovery method, latest observed operating system, and last discovery time.
 
 ## 5. Agent endpoints
 

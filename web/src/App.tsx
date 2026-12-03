@@ -1,8 +1,14 @@
 import { useEffect, useState } from 'react'
 import './App.css'
 
-type Resource = { id: string; name: string; hostname: string; address: string; status: string }
-type Finding = { id: string; title: string; severity: string; status: string; category?: string; evidence: Record<string,string> }
+type Resource = {
+  id: string; environment_id: string; environment_name: string; name: string
+  hostname: string; address: string; status: string; last_discovery: string
+  discovery_method: string; operating_system: string; os_version: string
+}
+type ResourcePage = { items: Resource[]; total: number; page: number; page_size: number }
+type Observation = { id: string; type: string; key: string; value: unknown; source: string; observed_at: string }
+type Finding = { id: string; resource_id: string; title: string; severity: string; status: string; category?: string; evidence: Record<string,string> }
 type Summary = { resources: number; active_findings: number; pending_approvals: number; environments: number }
 type AuthUser = { id:string; email:string; display_name:string; organisation_id:string; role:string }
 type Environment = { id:string; name:string; slug:string; environment_type:string }
@@ -28,9 +34,28 @@ function isStringRecord(value: unknown): value is Record<string,string> {
     Object.values(value).every(item=>typeof item==='string')
 }
 
+function formatObservation(value: unknown): string {
+  if (typeof value==='string') return value
+  return JSON.stringify(value) ?? String(value)
+}
+
+function isResourceStale(lastDiscovery: string): boolean {
+  const timestamp=Date.parse(lastDiscovery)
+  return Number.isFinite(timestamp) && Date.now()-timestamp>24*60*60*1000
+}
+
 function App() {
   const [summary,setSummary] = useState<Summary>({resources:0,active_findings:0,pending_approvals:0,environments:1})
   const [resources,setResources] = useState<Resource[]>([])
+  const [resourceTotal,setResourceTotal] = useState(0)
+  const [resourcePage,setResourcePage] = useState(1)
+  const [resourceSearch,setResourceSearch] = useState('')
+  const [resourceStatus,setResourceStatus] = useState('')
+  const [resourceEnvironment,setResourceEnvironment] = useState('')
+  const [resourceLoading,setResourceLoading] = useState(false)
+  const [selectedResource,setSelectedResource] = useState<Resource|null>(null)
+  const [resourceObservations,setResourceObservations] = useState<Observation[]>([])
+  const [resourceDetailTab,setResourceDetailTab] = useState<'overview'|'observations'|'findings'>('overview')
   const [findings,setFindings] = useState<Finding[]>([])
   const [message,setMessage] = useState('')
   const [name,setName] = useState('')
@@ -65,6 +90,20 @@ function App() {
   const [executions,setExecutions] = useState<Execution[]>([])
   const [executionKeys,setExecutionKeys] = useState<Record<string,string>>({})
 
+  const loadResources = async (page=resourcePage) => {
+    const params=new URLSearchParams({page:String(page),page_size:'10'})
+    if(resourceSearch.trim()) params.set('search',resourceSearch.trim())
+    if(resourceStatus) params.set('status',resourceStatus)
+    if(resourceEnvironment) params.set('environment_id',resourceEnvironment)
+    setResourceLoading(true)
+    try {
+      const result=await api<ResourcePage>(`/resources?${params.toString()}`)
+      setResources(result.items)
+      setResourceTotal(result.total)
+      setResourcePage(result.page)
+    } finally {setResourceLoading(false)}
+  }
+
   const login = async (event: React.FormEvent) => {
     event.preventDefault()
     try {
@@ -80,9 +119,8 @@ function App() {
   }
 
   const refresh = async () => {
-    const [nextSummary,nextResources,nextFindings,nextAgents,nextJobs,nextPolicies,nextBaselines,nextPlans,nextExecutions,nextEnvironments] = await Promise.all([
+    const [nextSummary,nextFindings,nextAgents,nextJobs,nextPolicies,nextBaselines,nextPlans,nextExecutions,nextEnvironments] = await Promise.all([
       api<Summary>('/dashboard/summary'),
-      api<Resource[]>('/resources'),
       api<Finding[]>('/findings'),
       api<Agent[]>('/agents'),
       api<DiscoveryJob[]>('/discovery/jobs'),
@@ -92,9 +130,10 @@ function App() {
       api<Execution[]>('/executions'),
       api<Environment[]>('/environments'),
     ])
-    setSummary(nextSummary); setResources(nextResources); setFindings(nextFindings); setAgents(nextAgents); setJobs(nextJobs); setPolicies(nextPolicies); setBaselines(nextBaselines); setPlans(nextPlans); setExecutions(nextExecutions)
+    setSummary(nextSummary); setFindings(nextFindings); setAgents(nextAgents); setJobs(nextJobs); setPolicies(nextPolicies); setBaselines(nextBaselines); setPlans(nextPlans); setExecutions(nextExecutions)
     setEnvironments(nextEnvironments)
     setSelectedEnvironment(current=>nextEnvironments.some(environment=>environment.id===current)?current:(nextEnvironments[0]?.id ?? ''))
+    await loadResources(resourcePage)
   }
   useEffect(()=>{
     api<AuthUser>('/auth/me')
@@ -136,6 +175,24 @@ function App() {
       setMessage(`Evaluation complete: ${findingCount} finding(s), ${inconclusiveCount} inconclusive check(s).`)
       await refresh()
     } catch(error){setMessage(error instanceof Error?error.message:'Evaluation failed')}
+  }
+
+  const openResource = async (resourceId:string) => {
+    try {
+      const [resource,observations]=await Promise.all([
+        api<Resource>(`/resources/${resourceId}`),
+        api<Observation[]>(`/resources/${resourceId}/observations`),
+      ])
+      setSelectedResource(resource)
+      setResourceObservations(observations)
+      setResourceDetailTab('overview')
+    } catch(error){setMessage(error instanceof Error?error.message:'Unable to load resource details')}
+  }
+
+  const filterResources = (event:React.FormEvent) => {
+    event.preventDefault()
+    setResourcePage(1)
+    loadResources(1).catch(error=>setMessage(error instanceof Error?error.message:'Unable to load resources'))
   }
 
   const createBaseline = async (event:React.FormEvent) => {
@@ -204,6 +261,7 @@ function App() {
   }
 
   const navigateTo = (section:string) => document.getElementById(section)?.scrollIntoView({behavior:'smooth',block:'start'})
+  const selectedResourceFindings=selectedResource?findings.filter(finding=>finding.resource_id===selectedResource.id):[]
 
   if (!authChecked) {
     return <div className="login-screen"><div className="login-card"><p className="eyebrow">Bricklayer</p><h1>Checking session</h1></div></div>
@@ -277,9 +335,37 @@ function App() {
           </article>
           <article className="panel">
             <div className="panel-title"><div><p className="eyebrow">Inventory</p><h2>Resources</h2></div></div>
-            {resources.length===0?<p className="empty">No resources have been discovered.</p>:resources.map(resource=><div className="resource" key={resource.id}><div><strong>{resource.name}</strong><small>{resource.hostname} · {resource.address}</small></div><button onClick={()=>evaluate(resource.id)}>Evaluate</button></div>)}
+            <form className="inventory-filters" onSubmit={filterResources}>
+              <label>Search<input value={resourceSearch} onChange={event=>setResourceSearch(event.target.value)} placeholder="Name, hostname, or address" maxLength={100} /></label>
+              <label>Environment<select value={resourceEnvironment} onChange={event=>setResourceEnvironment(event.target.value)}><option value="">All environments</option>{environments.map(environment=><option key={environment.id} value={environment.id}>{environment.name}</option>)}</select></label>
+              <label>Status<select value={resourceStatus} onChange={event=>setResourceStatus(event.target.value)}><option value="">All statuses</option>{['healthy','stale','degraded','offline','unknown'].map(status=><option key={status} value={status}>{status}</option>)}</select></label>
+              <button className="primary" type="submit" disabled={resourceLoading}>{resourceLoading?'Loading…':'Apply filters'}</button>
+            </form>
+            {resources.length===0?<p className="empty">{resourceLoading?'Loading resources…':'No matching resources.'}</p>:resources.map(resource=><div className="resource" key={resource.id}><div><strong>{resource.name}</strong><small>{resource.hostname || 'Hostname unavailable'} · {resource.address || 'Address unavailable'} · {resource.environment_name || 'Unknown environment'} · {resource.status}{isResourceStale(resource.last_discovery)?' · stale':''}</small><small>{[resource.operating_system,resource.os_version].filter(Boolean).join(' ')}{resource.discovery_method?` · via ${resource.discovery_method}`:''}</small></div><div className="resource-actions"><button onClick={()=>openResource(resource.id)}>Details</button><button onClick={()=>evaluate(resource.id)}>Evaluate</button></div></div>)}
+            <div className="inventory-pagination">
+              <small>{resourceTotal===0?'0 resources':`${(resourcePage-1)*10+1}–${Math.min(resourcePage*10,resourceTotal)} of ${resourceTotal}`}</small>
+              <div><button disabled={resourceLoading||resourcePage<=1} onClick={()=>loadResources(resourcePage-1).catch(error=>setMessage(error instanceof Error?error.message:'Unable to load resources'))}>Previous</button><button disabled={resourceLoading||resourcePage*10>=resourceTotal} onClick={()=>loadResources(resourcePage+1).catch(error=>setMessage(error instanceof Error?error.message:'Unable to load resources'))}>Next</button></div>
+            </div>
           </article>
         </section>
+        {selectedResource && <section className="panel inventory-detail">
+          <div className="panel-title inventory-detail-heading">
+            <div><p className="eyebrow">Resource detail</p><h2>{selectedResource.name}</h2><small>{selectedResource.hostname || 'Hostname unavailable'} · {selectedResource.environment_name || 'Unknown environment'}</small></div>
+            <button onClick={()=>setSelectedResource(null)}>Close</button>
+          </div>
+          <div className="inventory-tabs" role="tablist" aria-label="Resource detail">
+            {(['overview','observations','findings'] as const).map(tab=><button key={tab} role="tab" aria-selected={resourceDetailTab===tab} className={resourceDetailTab===tab?'selected':''} onClick={()=>setResourceDetailTab(tab)}>{tab}</button>)}
+          </div>
+          {resourceDetailTab==='overview' && <div className="inventory-facts">
+            <div><span>Status</span><strong>{selectedResource.status}{isResourceStale(selectedResource.last_discovery)?' · stale':''}</strong></div>
+            <div><span>Operating system</span><strong>{[selectedResource.operating_system,selectedResource.os_version].filter(Boolean).join(' ') || 'Not observed'}</strong></div>
+            <div><span>Address</span><strong>{selectedResource.address || 'Not reported'}</strong></div>
+            <div><span>Discovery</span><strong>{selectedResource.discovery_method || 'Unknown'} · {new Date(selectedResource.last_discovery).toLocaleString()}</strong></div>
+            <div><span>Observation count</span><strong>{resourceObservations.length}</strong></div>
+          </div>}
+          {resourceDetailTab==='observations' && (resourceObservations.length===0?<p className="empty">No observations are available for this resource.</p>:<div className="observation-list">{resourceObservations.map(observation=><div className="observation-row" key={observation.id}><div><strong>{observation.type} · {observation.key}</strong><small>{observation.source} · {new Date(observation.observed_at).toLocaleString()}</small></div><code>{formatObservation(observation.value)}</code></div>)}</div>)}
+          {resourceDetailTab==='findings' && (selectedResourceFindings.length===0?<p className="empty">No findings are associated with this resource.</p>:selectedResourceFindings.map(finding=><div className="finding" key={finding.id}><span className={`severity ${finding.severity}`}>{finding.severity}</span><div><strong>{finding.title}</strong><small>{finding.status} · {finding.category || 'security'}</small></div><button onClick={()=>navigateTo('findings')}>Open findings</button></div>))}
+        </section>}
         <section className="grid" id="remediation">
           <article className="panel">
             <div className="panel-title"><div><p className="eyebrow">Controlled change</p><h2>Remediation plans</h2></div></div>

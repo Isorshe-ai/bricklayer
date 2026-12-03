@@ -128,8 +128,29 @@ paths:
         "201": {description: Environment created}
   /resources:
     get:
+      parameters:
+        - {name: search, in: query, schema: {type: string, maxLength: 100}}
+        - {name: environment_id, in: query, schema: {type: string, format: uuid}}
+        - {name: status, in: query, schema: {type: string, maxLength: 32}}
+        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
+        - {name: page_size, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 25}}
       responses:
-        "200": {description: Resources}
+        "200": {description: Filtered, paginated resources with environment and OS summaries}
+        "400": {description: Invalid filters or pagination}
+  /resources/{resourceId}:
+    get:
+      parameters:
+        - {name: resourceId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        "200": {description: Resource detail}
+        "403": {description: Resource is outside the authenticated organisation}
+        "404": {description: Resource not found}
+  /resources/{resourceId}/observations:
+    get:
+      parameters:
+        - {name: resourceId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        "200": {description: Time-stamped resource observations}
   /policies/evaluate:
     post:
       requestBody:

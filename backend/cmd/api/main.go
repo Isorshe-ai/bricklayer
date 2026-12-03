@@ -43,13 +43,17 @@ type Environment struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 type Resource struct {
-	ID            string    `json:"id"`
-	EnvironmentID string    `json:"environment_id"`
-	Name          string    `json:"name"`
-	Hostname      string    `json:"hostname"`
-	Address       string    `json:"address"`
-	Status        string    `json:"status"`
-	LastDiscovery time.Time `json:"last_discovery"`
+	ID              string    `json:"id"`
+	EnvironmentID   string    `json:"environment_id"`
+	EnvironmentName string    `json:"environment_name"`
+	Name            string    `json:"name"`
+	Hostname        string    `json:"hostname"`
+	Address         string    `json:"address"`
+	Status          string    `json:"status"`
+	LastDiscovery   time.Time `json:"last_discovery"`
+	DiscoveryMethod string    `json:"discovery_method"`
+	OperatingSystem string    `json:"operating_system"`
+	OSVersion       string    `json:"os_version"`
 }
 type Observation struct {
 	ID         string      `json:"id"`
@@ -1324,37 +1328,7 @@ func main() {
 		}
 	})
 
-	mux.HandleFunc("/api/v1/resources", func(w http.ResponseWriter, r *http.Request) {
-		user, ok := s.requireAuth(w, r)
-		if !ok {
-			return
-		}
-		if s.db != nil {
-			rows, err := s.db.Query(r.Context(),
-				`SELECT id::text,environment_id::text,name,COALESCE(hostname,''),COALESCE(primary_ip,''),status,COALESCE(last_discovery,created_at)
-				 FROM resources WHERE organisation_id=$1`,
-				user.OrganisationID)
-			if err == nil {
-				out := make([]Resource, 0)
-				defer rows.Close()
-				for rows.Next() {
-					var resource Resource
-					if err := rows.Scan(&resource.ID, &resource.EnvironmentID, &resource.Name, &resource.Hostname, &resource.Address, &resource.Status, &resource.LastDiscovery); err == nil {
-						out = append(out, resource)
-					}
-				}
-				writeJSON(w, r, http.StatusOK, out)
-				return
-			}
-		}
-		s.mu.RLock()
-		out := make([]Resource, 0, len(s.resources))
-		for _, v := range s.resources {
-			out = append(out, v)
-		}
-		s.mu.RUnlock()
-		writeJSON(w, r, 200, out)
-	})
+	mux.HandleFunc("/api/v1/resources", s.handleResources)
 	mux.HandleFunc("/api/v1/resources/", func(w http.ResponseWriter, r *http.Request) {
 		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 		if len(parts) < 4 {
@@ -1375,11 +1349,28 @@ func main() {
 			return
 		}
 		if len(parts) == 4 {
+			if r.Method != http.MethodGet {
+				writeError(w, r, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Method not allowed.", nil)
+				return
+			}
 			var dbRes Resource
 			err := s.db.QueryRow(r.Context(),
-				`SELECT id::text,environment_id::text,name,COALESCE(hostname,''),COALESCE(primary_ip,''),status,COALESCE(last_discovery,created_at)
-				 FROM resources WHERE id=$1 AND organisation_id=$2`,
-				rid, user.OrganisationID).Scan(&dbRes.ID, &dbRes.EnvironmentID, &dbRes.Name, &dbRes.Hostname, &dbRes.Address, &dbRes.Status, &dbRes.LastDiscovery)
+				`SELECT r.id::text,r.environment_id::text,COALESCE(e.name,''),r.name,
+				        COALESCE(r.hostname,''),COALESCE(r.primary_ip,''),r.status,
+				        COALESCE(r.last_discovery,r.created_at),r.discovery_method,
+				        COALESCE(os.value->>'name',''),COALESCE(os.value->>'version','')
+				 FROM resources r
+				 LEFT JOIN environments e ON e.id=r.environment_id
+				 LEFT JOIN LATERAL (
+				   SELECT value FROM observations
+				   WHERE resource_id=r.id AND observation_key='os'
+				   ORDER BY observed_at DESC,ingested_at DESC LIMIT 1
+				 ) os ON true
+				 WHERE r.id=$1 AND r.organisation_id=$2`,
+				rid, user.OrganisationID).Scan(
+				&dbRes.ID, &dbRes.EnvironmentID, &dbRes.EnvironmentName, &dbRes.Name,
+				&dbRes.Hostname, &dbRes.Address, &dbRes.Status, &dbRes.LastDiscovery,
+				&dbRes.DiscoveryMethod, &dbRes.OperatingSystem, &dbRes.OSVersion)
 			if err != nil {
 				writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "Resource not found.", nil)
 				return
@@ -1431,9 +1422,19 @@ func main() {
 					var observation Observation
 					var value []byte
 					if err := rows.Scan(&observation.ID, &observation.ResourceID, &observation.Type, &observation.Key, &value, &observation.Source, &observation.ObservedAt); err == nil {
-						_ = json.Unmarshal(value, &observation.Value)
+						if err := json.Unmarshal(value, &observation.Value); err != nil {
+							writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "A stored observation has invalid data.", nil)
+							return
+						}
 						out = append(out, observation)
+					} else {
+						writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to read observations.", nil)
+						return
 					}
+				}
+				if err := rows.Err(); err != nil {
+					writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to read observations.", nil)
+					return
 				}
 				writeJSON(w, r, 200, out)
 				return
