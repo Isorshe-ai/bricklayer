@@ -1951,37 +1951,7 @@ func main() {
 		s.mu.RUnlock()
 		writeJSON(w, r, 200, out)
 	})
-	mux.HandleFunc("/api/v1/dashboard/summary", func(w http.ResponseWriter, r *http.Request) {
-		user, ok := s.requireAuth(w, r)
-		if !ok {
-			return
-		}
-		if s.db != nil {
-			var resources, active, pending, environments int
-			_ = s.db.QueryRow(r.Context(), `SELECT count(*) FROM resources WHERE organisation_id=$1`, user.OrganisationID).Scan(&resources)
-			_ = s.db.QueryRow(r.Context(), `SELECT count(*) FROM findings WHERE organisation_id=$1 AND status='active'`, user.OrganisationID).Scan(&active)
-			_ = s.db.QueryRow(r.Context(), `SELECT count(*) FROM remediation_plans WHERE organisation_id=$1 AND status='awaiting_approval'`, user.OrganisationID).Scan(&pending)
-			_ = s.db.QueryRow(r.Context(), `SELECT count(*) FROM environments WHERE organisation_id=$1`, user.OrganisationID).Scan(&environments)
-			writeJSON(w, r, http.StatusOK, map[string]int{"resources": resources, "active_findings": active, "pending_approvals": pending, "environments": environments})
-			return
-		}
-		s.mu.RLock()
-		active := 0
-		pending := 0
-		for _, f := range s.findings {
-			if f.Status == "active" {
-				active++
-			}
-		}
-		for _, p := range s.plans {
-			if p.Status == "awaiting_approval" {
-				pending++
-			}
-		}
-		summary := map[string]int{"resources": len(s.resources), "active_findings": active, "pending_approvals": pending, "environments": len(s.environments)}
-		s.mu.RUnlock()
-		writeJSON(w, r, 200, summary)
-	})
+	mux.HandleFunc("/api/v1/dashboard/summary", s.handleDashboardSummary)
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !applyCORSHeaders(w, r, allowedOrigins) {

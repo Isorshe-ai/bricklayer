@@ -151,6 +151,10 @@ paths:
         - {name: resourceId, in: path, required: true, schema: {type: string, format: uuid}}
       responses:
         "200": {description: Time-stamped resource observations}
+  /dashboard/summary:
+    get:
+      responses:
+        "200": {description: Tenant-scoped inventory, freshness, findings, approvals, distributions, and recent resources}
   /policies/evaluate:
     post:
       requestBody:

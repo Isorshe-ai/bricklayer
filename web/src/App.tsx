@@ -9,7 +9,13 @@ type Resource = {
 type ResourcePage = { items: Resource[]; total: number; page: number; page_size: number }
 type Observation = { id: string; type: string; key: string; value: unknown; source: string; observed_at: string }
 type Finding = { id: string; resource_id: string; title: string; severity: string; status: string; category?: string; evidence: Record<string,string> }
-type Summary = { resources: number; active_findings: number; pending_approvals: number; environments: number }
+type DashboardBreakdown = { id?: string; name: string; count: number }
+type Summary = {
+  resources: number; online_resources: number; recently_seen_resources: number
+  active_findings: number; resources_with_active_findings: number; pending_approvals: number; environments: number
+  resources_by_environment: DashboardBreakdown[]; resources_by_os: DashboardBreakdown[]
+  resources_by_discovery_method: DashboardBreakdown[]; recently_discovered: Resource[]
+}
 type AuthUser = { id:string; email:string; display_name:string; organisation_id:string; role:string }
 type Environment = { id:string; name:string; slug:string; environment_type:string }
 type Agent = { id:string; name:string; agent_version:string; status:string; last_seen_at:string; resource_id:string }
@@ -45,7 +51,11 @@ function isResourceStale(lastDiscovery: string): boolean {
 }
 
 function App() {
-  const [summary,setSummary] = useState<Summary>({resources:0,active_findings:0,pending_approvals:0,environments:1})
+  const [summary,setSummary] = useState<Summary>({
+    resources:0,online_resources:0,recently_seen_resources:0,active_findings:0,
+    resources_with_active_findings:0,pending_approvals:0,environments:0,
+    resources_by_environment:[],resources_by_os:[],resources_by_discovery_method:[],recently_discovered:[],
+  })
   const [resources,setResources] = useState<Resource[]>([])
   const [resourceTotal,setResourceTotal] = useState(0)
   const [resourcePage,setResourcePage] = useState(1)
@@ -262,6 +272,11 @@ function App() {
 
   const navigateTo = (section:string) => document.getElementById(section)?.scrollIntoView({behavior:'smooth',block:'start'})
   const selectedResourceFindings=selectedResource?findings.filter(finding=>finding.resource_id===selectedResource.id):[]
+  const dashboardBreakdowns:{title:string;items:DashboardBreakdown[]}[]=[
+    {title:'Resources by environment',items:summary.resources_by_environment},
+    {title:'Resources by operating system',items:summary.resources_by_os},
+    {title:'Resources by discovery method',items:summary.resources_by_discovery_method},
+  ]
 
   if (!authChecked) {
     return <div className="login-screen"><div className="login-card"><p className="eyebrow">Bricklayer</p><h1>Checking session</h1></div></div>
@@ -295,10 +310,27 @@ function App() {
       <main id="overview">
         <header><div><p className="eyebrow">Operations intelligence</p><h1>Infrastructure posture</h1></div><div className="header-actions"><span className="live-dot">Control plane live</span><button className="profile" onClick={()=>refresh().catch(error=>setMessage(error instanceof Error?error.message:'Unable to refresh data'))}>Refresh data</button><button className="profile" onClick={logout}>{authUser.display_name || authUser.email} · Sign out</button></div></header>
         {message && <div className="notice">{message}</div>}
-        <section className="metrics">
-          <article><span>Resources</span><strong>{summary.resources}</strong><small>Across {summary.environments} environment</small></article>
-          <article><span>Active findings</span><strong>{summary.active_findings}</strong><small>Require attention</small></article>
-          <article><span>Pending approvals</span><strong>{summary.pending_approvals}</strong><small>Production changes</small></article>
+        <section className="metrics dashboard-metrics">
+          <article><span>Total resources</span><strong>{summary.resources}</strong><small>Across {summary.environments} environments</small></article>
+          <article><span>Online</span><strong>{summary.online_resources}</strong><small>Healthy and seen in the last 5 minutes</small></article>
+          <article><span>Seen in 24 hours</span><strong>{summary.recently_seen_resources}</strong><small>Recently reporting or discovered</small></article>
+          <article><span>Active findings</span><strong>{summary.active_findings}</strong><small>Unresolved, excluding accepted risk</small></article>
+          <article><span>Resources with findings</span><strong>{summary.resources_with_active_findings}</strong><small>Need operator attention</small></article>
+          <article><span>Pending approvals</span><strong>{summary.pending_approvals}</strong><small>Awaiting an approver</small></article>
+          <article><span>Environments</span><strong>{summary.environments}</strong><small>In this organisation</small></article>
+        </section>
+        <section className="dashboard-panels">
+          {dashboardBreakdowns.map(breakdown=><article className="panel" key={breakdown.title}>
+            <div className="panel-title"><div><p className="eyebrow">Inventory overview</p><h2>{breakdown.title}</h2></div></div>
+            {breakdown.items.length===0?<p className="empty">No inventory data yet.</p>:breakdown.items.map(item=><div className="dashboard-distribution" key={item.id||item.name}><span>{item.name}</span><strong>{item.count}</strong></div>)}
+          </article>)}
+          <article className="panel">
+            <div className="panel-title"><div><p className="eyebrow">Latest activity</p><h2>Recently discovered</h2></div></div>
+            {summary.recently_discovered.length===0?<p className="empty">No resources have been discovered.</p>:summary.recently_discovered.map(resource=><div className="dashboard-recent-resource" key={resource.id}>
+              <div><strong>{resource.name}</strong><small>{resource.environment_name} · {resource.status} · {new Date(resource.last_discovery).toLocaleString()}</small></div>
+              <button onClick={()=>openResource(resource.id)}>Details</button>
+            </div>)}
+          </article>
         </section>
         <section className="grid" id="infrastructure">
           <article className="panel">

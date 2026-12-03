@@ -54,7 +54,7 @@ Exit: both onboarding methods discover supported Linux servers.
 - [x] Resource list/detail APIs.
 - [x] Observation queries.
 - [ ] Resource relationships.
-- [ ] Dashboard summary.
+- [x] Dashboard summary.
 - [x] Inventory UI.
 - [x] Resource detail tabs.
 - [x] Search, filtering and pagination.

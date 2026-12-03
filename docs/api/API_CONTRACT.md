@@ -73,6 +73,8 @@ Pagination: `?page=1&page_size=25`. Resource listing defaults to 25 and enforces
 
 `GET /resources` accepts `search` (name, hostname, or address), `environment_id`, and `status` filters. Its `data` contains `items`, `total`, `page`, and `page_size`. Each item includes its environment, discovery method, latest observed operating system, and last discovery time.
 
+The dashboard summary includes resource totals, healthy resources seen in the last five minutes, resources seen in the last 24 hours, unresolved findings, resources with unresolved findings, pending approvals, and resource distributions by environment, operating system, and discovery method. It also returns the five most recently discovered resources.
+
 ## 5. Agent endpoints
 
 | Method | Path | Purpose |
@@ -121,7 +123,7 @@ Execution requires an `Idempotency-Key` header.
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/audit-events` | Query audit |
-| GET | `/dashboard/summary` | Dashboard summary |
+| GET | `/dashboard/summary` | Tenant-scoped inventory, freshness, findings, approval and distribution summary |
 | GET | `/dashboard/activity` | Recent activity |
 | GET | `/health/live` | Liveness |
 | GET | `/health/ready` | Readiness |

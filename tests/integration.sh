@@ -59,6 +59,16 @@ resource_detail="$(curl -fsS -b "$owner_cookie" "$api/api/v1/resources/$resource
 printf '%s' "$resource_detail" | EXPECTED_RESOURCE="$resource_id" python3 -c 'import json,os,sys; resource=json.load(sys.stdin)["data"]; assert resource["id"]==os.environ["EXPECTED_RESOURCE"] and resource["environment_name"].startswith("Integration ")'
 resource_observations="$(curl -fsS -b "$owner_cookie" "$api/api/v1/resources/$resource_id/observations")"
 printf '%s' "$resource_observations" | python3 -c 'import json,sys; observations=json.load(sys.stdin)["data"]; assert any(o["key"]=="ClientAliveInterval" and o["value"]=="30" for o in observations)'
+dashboard_summary="$(curl -fsS -b "$owner_cookie" "$api/api/v1/dashboard/summary")"
+printf '%s' "$dashboard_summary" | EXPECTED_RESOURCE="$resource_id" python3 -c '
+import json,os,sys
+summary=json.load(sys.stdin)["data"]
+assert summary["resources"] >= 1 and summary["online_resources"] >= 1 and summary["recently_seen_resources"] >= 1
+assert any(resource["id"]==os.environ["EXPECTED_RESOURCE"] for resource in summary["recently_discovered"])
+assert isinstance(summary["resources_by_environment"],list)
+assert isinstance(summary["resources_by_os"],list)
+assert isinstance(summary["resources_by_discovery_method"],list)
+'
 
 curl -fsS -b "$owner_cookie" -H 'Content-Type: application/json' \
   -d '{"resource_id":"'"$resource_id"'","policy_id":"00000000-0000-0000-0000-000000000101"}' \
