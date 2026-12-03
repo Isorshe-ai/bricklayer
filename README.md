@@ -7,7 +7,7 @@
 
 Bricklayer is an open-source, self-hosted control plane for infrastructure inventory, security posture, and controlled operations. This repository contains an early working implementation and the product/engineering specifications.
 
-> **Warning:** This is an early development build, not production-ready. SSH discovery does not connect to hosts. Native remediation is limited to one reviewed SSH setting and requires a separately approved plan plus a recently active agent running on the managed Linux host. Test it in a disposable environment first.
+> **Warning:** This is an early development build, not production-ready. SSH discovery supports fixed, read-only Linux inventory commands and requires a separately supplied, verified host key. Native remediation is limited to one reviewed SSH setting and requires a separately approved plan plus a recently active agent running on the managed Linux host. Test it in a disposable environment first.
 
 ## Run locally
 
@@ -49,7 +49,9 @@ The agent stores its credential at `/var/lib/bricklayer/agent.credential`, submi
 
 ### SSH discovery
 
-The UI currently records an SSH target and queues a job record. It does **not** connect to the target, verify its host key, collect inventory over SSH, or securely retrieve SSH credentials.
+SSH discovery connects to the selected host, verifies the supplied OpenSSH public host key, and runs a fixed set of read-only commands for system identity, OS release, kernel, architecture, CPU and memory. When available, `sshd -T` supplies the SSH policy observations used by the policy evaluator. Discovery is bounded by connection and command timeouts, command output limits, and a 30-second request deadline. A successful discovery stores normalized observations and reconciles the resource by machine ID; failures are recorded as failed jobs and do not create healthy inventory entries.
+
+The UI accepts either a password or private key (with an optional passphrase) for the discovery request. These credentials are not persisted by Bricklayer; only the SSH target metadata and public host key are stored. Use HTTPS for any control-plane connection that is not confined to the same host. Discovery never accepts arbitrary commands.
 
 ### Baselines and findings
 
@@ -119,6 +121,7 @@ cd agent && go run ./cmd/bricklayer-agent
 ## Documents
 
 - [Product requirements](docs/product/PRD.md)
+- [Primary product description and roadmap](Bricklayer-product-description.md)
 - [Architecture](docs/architecture/ARCHITECTURE.md)
 - [Architecture decisions](docs/architecture/DECISIONS.md)
 - [Data model](docs/data/DATA_MODEL.md)

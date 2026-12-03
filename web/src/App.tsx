@@ -5,11 +5,12 @@ type Resource = { id: string; name: string; hostname: string; address: string; s
 type Finding = { id: string; title: string; severity: string; status: string; category?: string; evidence: Record<string,string> }
 type Summary = { resources: number; active_findings: number; pending_approvals: number; environments: number }
 type AuthUser = { id:string; email:string; display_name:string; organisation_id:string; role:string }
+type Environment = { id:string; name:string; slug:string; environment_type:string }
 type Agent = { id:string; name:string; agent_version:string; status:string; last_seen_at:string; resource_id:string }
-type DiscoveryJob = { id:string; discovery_method:string; status:string; created_at:string }
+type DiscoveryJob = { id:string; discovery_method:string; status:string; resource_id?:string; error_summary?:string; created_at:string }
 type Policy = { id:string; name:string; description:string; category:string; severity:string; status:string }
 type Baseline = { id:string; name:string; description:string; state:Record<string,string>; status:string }
-type RemediationPlan = { id:string; finding_id:string; adapter:string; action_type:string; status:string; plan_version:number }
+type RemediationPlan = { id:string; finding_id:string; resource_id:string; creator:string; adapter:string; action_type:string; status:string; plan_version:number; expires_at:string }
 type Execution = { id:string; plan_id:string; status:string; adapter:string; output:string }
 
 const API = import.meta.env.VITE_API_URL || '/api/v1'
@@ -34,13 +35,25 @@ function App() {
   const [email,setEmail] = useState('')
   const [password,setPassword] = useState('')
   const [agents,setAgents] = useState<Agent[]>([])
+  const [environments,setEnvironments] = useState<Environment[]>([])
+  const [selectedEnvironment,setSelectedEnvironment] = useState('')
+  const [environmentName,setEnvironmentName] = useState('')
+  const [environmentSlug,setEnvironmentSlug] = useState('')
+  const [environmentType,setEnvironmentType] = useState('production')
   const [jobs,setJobs] = useState<DiscoveryJob[]>([])
   const [enrollmentToken,setEnrollmentToken] = useState('')
   const [knownHostKey,setKnownHostKey] = useState('')
+  const [sshUsername,setSshUsername] = useState('bricklayer-discovery')
+  const [sshPort,setSshPort] = useState('22')
+  const [sshAuthMethod,setSshAuthMethod] = useState<'password'|'private_key'>('password')
+  const [sshPassword,setSshPassword] = useState('')
+  const [sshPrivateKey,setSshPrivateKey] = useState('')
+  const [sshPassphrase,setSshPassphrase] = useState('')
   const [policies,setPolicies] = useState<Policy[]>([])
   const [baselines,setBaselines] = useState<Baseline[]>([])
   const [plans,setPlans] = useState<RemediationPlan[]>([])
   const [executions,setExecutions] = useState<Execution[]>([])
+  const [executionKeys,setExecutionKeys] = useState<Record<string,string>>({})
 
   const login = async (event: React.FormEvent) => {
     event.preventDefault()
@@ -57,7 +70,7 @@ function App() {
   }
 
   const refresh = async () => {
-    const [nextSummary,nextResources,nextFindings,nextAgents,nextJobs,nextPolicies,nextBaselines,nextPlans,nextExecutions] = await Promise.all([
+    const [nextSummary,nextResources,nextFindings,nextAgents,nextJobs,nextPolicies,nextBaselines,nextPlans,nextExecutions,nextEnvironments] = await Promise.all([
       api<Summary>('/dashboard/summary'),
       api<Resource[]>('/resources'),
       api<Finding[]>('/findings'),
@@ -67,8 +80,11 @@ function App() {
       api<Baseline[]>('/baselines'),
       api<RemediationPlan[]>('/remediation-plans'),
       api<Execution[]>('/executions'),
+      api<Environment[]>('/environments'),
     ])
     setSummary(nextSummary); setResources(nextResources); setFindings(nextFindings); setAgents(nextAgents); setJobs(nextJobs); setPolicies(nextPolicies); setBaselines(nextBaselines); setPlans(nextPlans); setExecutions(nextExecutions)
+    setEnvironments(nextEnvironments)
+    setSelectedEnvironment(current=>nextEnvironments.some(environment=>environment.id===current)?current:(nextEnvironments[0]?.id ?? ''))
   }
   useEffect(()=>{
     api<AuthUser>('/auth/me')
@@ -79,10 +95,27 @@ function App() {
   const onboard = async (event: React.FormEvent) => {
     event.preventDefault()
     try {
-      await api<{id:string}>('/discovery/ssh',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,hostname,address,environment_id:'00000000-0000-0000-0000-000000000002',port:22,username:'bricklayer-discovery',credential_reference:'credential:discovery-default',known_host_key:knownHostKey})})
-      setName(''); setHostname(''); setAddress(''); setKnownHostKey(''); setMessage('Server onboarded')
+      const credential=sshAuthMethod==='password'?{password:sshPassword}:{private_key:sshPrivateKey,passphrase:sshPassphrase}
+      const result=await api<{id:string;resource_id:string;status:string}>('/discovery/ssh',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,hostname,address,environment_id:selectedEnvironment,port:Number(sshPort),username:sshUsername,known_host_key:knownHostKey,...credential})})
+      setName(''); setHostname(''); setAddress(''); setKnownHostKey('')
+      setMessage(`SSH discovery ${result.status}. Resource ${result.resource_id} added to inventory.`)
       await refresh()
-    } catch (error){setMessage(error instanceof Error?error.message:'Onboarding failed')}
+    } catch (error){
+      let errorMessage=error instanceof Error?error.message:'Onboarding failed'
+      try {await refresh()} catch(refreshError){errorMessage+=`; refresh failed: ${refreshError instanceof Error?refreshError.message:'unknown error'}`}
+      setMessage(errorMessage)
+    }
+    finally {setSshPassword(''); setSshPrivateKey(''); setSshPassphrase('')}
+  }
+
+  const createEnvironment = async (event: React.FormEvent) => {
+    event.preventDefault()
+    try {
+      await api<Environment>('/environments',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:environmentName,slug:environmentSlug,environment_type:environmentType})})
+      setEnvironmentName(''); setEnvironmentSlug('')
+      setMessage('Environment created')
+      await refresh()
+    } catch(error){setMessage(error instanceof Error?error.message:'Unable to create environment')}
   }
 
   const evaluate = async (resourceId:string) => {
@@ -115,6 +148,27 @@ function App() {
     } catch(error){setMessage(error instanceof Error?error.message:'Remediation failed')}
   }
 
+  const reviewPlan = async (plan:RemediationPlan,decision:'approve'|'reject') => {
+    try {
+      const decisionLabel=decision==='approve'?'Approved':'Rejected'
+      await api(`/remediation-plans/${plan.id}/${decision}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({plan_version:plan.plan_version,comment:`${decisionLabel} in Bricklayer`})})
+      setMessage(`Plan ${decisionLabel.toLowerCase()}`)
+      await refresh()
+    } catch(error){setMessage(error instanceof Error?error.message:`Unable to ${decision} plan`)}
+  }
+
+  const executePlan = async (plan:RemediationPlan) => {
+    const key=executionKeys[plan.id] || crypto.randomUUID()
+    setExecutionKeys(current=>({...current,[plan.id]:key}))
+    try {
+      await api(`/remediation-plans/${plan.id}/execute`,{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':key},body:JSON.stringify({plan_version:plan.plan_version})})
+      setMessage('Approved remediation queued for the enrolled agent')
+      await refresh()
+    } catch(error){setMessage(error instanceof Error?error.message:'Unable to queue remediation')}
+  }
+
+  const navigateTo = (section:string) => document.getElementById(section)?.scrollIntoView({behavior:'smooth',block:'start'})
+
   if (!authChecked) {
     return <div className="login-screen"><div className="login-card"><p className="eyebrow">Bricklayer</p><h1>Checking session</h1></div></div>
   }
@@ -132,7 +186,7 @@ function App() {
             <label>Password<input type="password" value={password} onChange={e=>setPassword(e.target.value)} required /></label>
             <button className="primary" type="submit">Sign in</button>
           </form>
-          <small>Default development credentials are configured during first startup.</small>
+          <small>Sign in with the owner account created from your deployment configuration.</small>
         </div>
       </div>
     )
@@ -142,25 +196,31 @@ function App() {
     <div className="app-shell">
       <aside>
         <div className="brand"><span>B</span><strong>Bricklayer</strong></div>
-        <nav><button className="active">Overview</button><button>Infrastructure</button><button>Findings</button><button>Remediation</button></nav>
+        <nav><button onClick={()=>navigateTo('overview')}>Overview</button><button onClick={()=>navigateTo('infrastructure')}>Infrastructure</button><button onClick={()=>navigateTo('findings')}>Findings</button><button onClick={()=>navigateTo('remediation')}>Remediation</button></nav>
       </aside>
-      <main>
-        <header><div><p className="eyebrow">Operations intelligence</p><h1>Infrastructure posture</h1></div><div className="header-actions"><span className="live-dot">Control plane live</span><button className="profile" onClick={logout}>{authUser.display_name || authUser.email} · Sign out</button></div></header>
+      <main id="overview">
+        <header><div><p className="eyebrow">Operations intelligence</p><h1>Infrastructure posture</h1></div><div className="header-actions"><span className="live-dot">Control plane live</span><button className="profile" onClick={()=>refresh().catch(error=>setMessage(error instanceof Error?error.message:'Unable to refresh data'))}>Refresh data</button><button className="profile" onClick={logout}>{authUser.display_name || authUser.email} · Sign out</button></div></header>
         {message && <div className="notice">{message}</div>}
         <section className="metrics">
           <article><span>Resources</span><strong>{summary.resources}</strong><small>Across {summary.environments} environment</small></article>
           <article><span>Active findings</span><strong>{summary.active_findings}</strong><small>Require attention</small></article>
           <article><span>Pending approvals</span><strong>{summary.pending_approvals}</strong><small>Production changes</small></article>
         </section>
-        <section className="grid">
+        <section className="grid" id="infrastructure">
           <article className="panel">
-            <div className="panel-title"><div><p className="eyebrow">Discovery</p><h2>Onboard SSH server</h2></div></div>
+            <div className="panel-title"><div><p className="eyebrow">Verified SSH discovery</p><h2>Discover Linux server</h2></div></div>
             <form onSubmit={onboard}>
               <label>Server name<input value={name} onChange={e=>setName(e.target.value)} placeholder="app-server-01" required /></label>
               <label>Hostname<input value={hostname} onChange={e=>setHostname(e.target.value)} placeholder="app.example.internal" required /></label>
               <label>Address<input value={address} onChange={e=>setAddress(e.target.value)} placeholder="10.0.0.10" required /></label>
-              <label>Verified known-host key<input value={knownHostKey} onChange={e=>setKnownHostKey(e.target.value)} placeholder="ssh-ed25519 AAAA..." required /></label>
-              <button className="primary" type="submit">Register server</button>
+              <label>SSH port<input type="number" min="1" max="65535" value={sshPort} onChange={e=>setSshPort(e.target.value)} required /></label>
+              <label>Environment<select value={selectedEnvironment} onChange={e=>setSelectedEnvironment(e.target.value)} required>{environments.map(environment=><option key={environment.id} value={environment.id}>{environment.name}</option>)}</select></label>
+              <label>SSH username<input value={sshUsername} onChange={e=>setSshUsername(e.target.value)} autoComplete="username" required /></label>
+              <label>Authentication method<select value={sshAuthMethod} onChange={e=>setSshAuthMethod(e.target.value as 'password'|'private_key')}><option value="password">Password</option><option value="private_key">Private key</option></select></label>
+              {sshAuthMethod==='password'?<label>SSH password<input type="password" value={sshPassword} onChange={e=>setSshPassword(e.target.value)} autoComplete="new-password" required /></label>:<><label>Private key<textarea value={sshPrivateKey} onChange={e=>setSshPrivateKey(e.target.value)} rows={5} autoComplete="off" required /></label><label>Private key passphrase (if encrypted)<input type="password" value={sshPassphrase} onChange={e=>setSshPassphrase(e.target.value)} autoComplete="new-password" /></label></>}
+              <label>Verified SSH host public key<input value={knownHostKey} onChange={e=>setKnownHostKey(e.target.value)} placeholder="ssh-ed25519 AAAA..." required /></label>
+              <small>Credentials are used for this discovery request only and are not stored. Use HTTPS when connecting to a non-local control plane.</small>
+              <button className="primary" type="submit" disabled={!selectedEnvironment}>Connect and discover</button>
             </form>
           </article>
           <article className="panel">
@@ -170,27 +230,37 @@ function App() {
             {agents.length===0?<p className="empty">No enrolled agents.</p>:agents.map(agent=><div className="resource" key={agent.id}><div><strong>{agent.name}</strong><small>{agent.status} · {agent.agent_version}</small></div></div>)}
           </article>
           <article className="panel">
+            <div className="panel-title"><div><p className="eyebrow">Configuration</p><h2>Environments</h2></div></div>
+            <form onSubmit={createEnvironment}>
+              <label>Name<input value={environmentName} onChange={e=>setEnvironmentName(e.target.value)} placeholder="Staging" required /></label>
+              <label>Slug<input value={environmentSlug} onChange={e=>setEnvironmentSlug(e.target.value)} placeholder="staging" pattern="[a-z0-9]+(-[a-z0-9]+)*" required /></label>
+              <label>Type<select value={environmentType} onChange={e=>setEnvironmentType(e.target.value)}><option value="production">Production</option><option value="staging">Staging</option><option value="development">Development</option></select></label>
+              <button className="primary" type="submit">Create environment</button>
+            </form>
+            {environments.map(environment=><div className="resource" key={environment.id}><div><strong>{environment.name}</strong><small>{environment.environment_type} · {environment.slug}</small></div></div>)}
+          </article>
+          <article className="panel">
             <div className="panel-title"><div><p className="eyebrow">Inventory</p><h2>Resources</h2></div></div>
             {resources.length===0?<p className="empty">No resources have been discovered.</p>:resources.map(resource=><div className="resource" key={resource.id}><div><strong>{resource.name}</strong><small>{resource.hostname} · {resource.address}</small></div><button onClick={()=>evaluate(resource.id)}>Evaluate</button></div>)}
           </article>
         </section>
-        <section className="grid">
+        <section className="grid" id="remediation">
           <article className="panel">
             <div className="panel-title"><div><p className="eyebrow">Controlled change</p><h2>Remediation plans</h2></div></div>
-            {plans.length===0?<p className="empty">No remediation plans.</p>:plans.map(plan=><div className="resource" key={plan.id}><div><strong>{plan.action_type}</strong><small>{plan.adapter} · v{plan.plan_version} · {plan.status}</small></div></div>)}
+            {plans.length===0?<p className="empty">No remediation plans.</p>:plans.map(plan=><div className="resource" key={plan.id}><div><strong>{plan.action_type}</strong><small>{plan.adapter} · v{plan.plan_version} · {plan.status} · created by {plan.creator || 'unknown'}</small></div>{plan.status==='awaiting_approval'&&plan.creator!==authUser.email&&<><button onClick={()=>reviewPlan(plan,'approve')}>Approve</button><button onClick={()=>reviewPlan(plan,'reject')}>Reject</button></>}{plan.status==='approved'&&<button onClick={()=>executePlan(plan)}>Queue execution</button>}</div>)}
           </article>
           <article className="panel">
             <div className="panel-title"><div><p className="eyebrow">Execution history</p><h2>Executions</h2></div></div>
             {executions.length===0?<p className="empty">No executions.</p>:executions.map(execution=><div className="resource" key={execution.id}><div><strong>{execution.status}</strong><small>{execution.adapter} · {execution.output}</small></div></div>)}
           </article>
         </section>
-        <section className="panel findings">
+        <section className="panel findings" id="findings">
           <div className="panel-title"><div><p className="eyebrow">Security posture</p><h2>Findings</h2></div></div>
-          {findings.length===0?<p className="empty">No active findings.</p>:findings.map(finding=><div className="finding" key={finding.id}><span className={`severity ${finding.severity}`}>{finding.severity}</span><div><strong>{finding.title}</strong><small>{finding.status} · {finding.category || 'security'} · {finding.evidence?.observed ?? 'evidence available'}</small></div>{finding.status==='active'&&<><button onClick={()=>acknowledgeFinding(finding.id)}>Acknowledge</button><button onClick={()=>remediate(finding.id)}>Create & approve remediation</button></>}</div>)}
+          {findings.length===0?<p className="empty">No active findings.</p>:findings.map(finding=><div className="finding" key={finding.id}><span className={`severity ${finding.severity}`}>{finding.severity}</span><div><strong>{finding.title}</strong><small>{finding.status} · {finding.category || 'security'} · {finding.evidence?.observed ?? 'evidence available'}</small></div>{finding.status==='active'&&<button onClick={()=>acknowledgeFinding(finding.id)}>Acknowledge</button>}{['active','acknowledged','in_progress'].includes(finding.status)&&<button onClick={()=>remediate(finding.id)}>Create remediation plan</button>}</div>)}
         </section>
         <section className="panel findings">
           <div className="panel-title"><div><p className="eyebrow">Discovery queue</p><h2>Jobs</h2></div></div>
-          {jobs.length===0?<p className="empty">No discovery jobs.</p>:jobs.map(job=><div className="resource" key={job.id}><div><strong>{job.discovery_method.toUpperCase()} discovery</strong><small>{job.status} · {job.id}</small></div></div>)}
+          {jobs.length===0?<p className="empty">No discovery jobs.</p>:jobs.map(job=><div className="resource" key={job.id}><div><strong>{job.discovery_method.toUpperCase()} discovery · {job.status}</strong><small>{job.id}{job.resource_id?` · resource ${job.resource_id}`:''}{job.error_summary?` · ${job.error_summary}`:''}</small></div></div>)}
         </section>
         <section className="grid">
           <article className="panel">

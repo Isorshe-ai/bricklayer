@@ -37,16 +37,16 @@ Exit: users can securely manage an organisation and its environments.
 
 ### M2 — Discovery
 - [ ] Resource registry.
-- [ ] Enrollment token lifecycle.
-- [ ] Agent identity and heartbeat.
-- [ ] Go agent system collector.
-- [ ] Observation ingestion.
-- [ ] SSH credential references.
-- [ ] SSH host key verification.
-- [ ] SSH read-only discovery.
-- [ ] Normalised observation model.
+- [x] Enrollment token lifecycle.
+- [x] Agent identity and heartbeat.
+- [x] Basic Go agent system collector.
+- [x] Observation ingestion.
+- [x] One-time SSH credential submission without persistence.
+- [x] SSH host key verification.
+- [x] Fixed, read-only SSH discovery with bounded output and timeouts.
+- [x] Normalised observation model.
 - [ ] Duplicate identity review.
-- [ ] Onboarding UI.
+- [x] Onboarding UI.
 
 Exit: both onboarding methods discover supported Linux servers.
 
@@ -79,14 +79,14 @@ Exit: an intentional configuration change generates a finding with evidence.
 - [ ] Adapter interface.
 - [ ] Action registry.
 - [ ] Plan validation.
-- [ ] Approval workflow.
-- [ ] Approval expiry and version binding.
-- [ ] Execution queue and locking.
-- [ ] First native action.
-- [ ] Verification engine.
-- [ ] Audit lifecycle.
-- [ ] Approval/execution UI.
-- [ ] Safety tests.
+- [x] Approval workflow.
+- [x] Approval expiry and version binding.
+- [x] Execution queue and per-resource serialization.
+- [x] First native action.
+- [x] Post-action verification.
+- [x] Audit lifecycle.
+- [x] Approval/execution UI.
+- [x] Safety tests.
 
 Exit: a finding can be corrected through an approved and verified native action.
 

@@ -101,11 +101,11 @@ Both discovery paths must produce the same normalised resource and observation m
 - Agent submits task results.
 
 ### SSH path
-- Administrator registers host and credential reference.
-- Bricklayer validates host key and connectivity.
-- Worker runs a fixed, read-only discovery command set.
+- Administrator supplies a one-time password or private key and a pinned host public key.
+- The API validates the host key and connects with bounded connection and command timeouts.
+- The API runs a fixed, read-only discovery command set.
 - Results are normalised into observations.
-- Credential material is encrypted or referenced through a secure secret provider.
+- Credential material is held only for the request and is never persisted.
 
 ### Resource identity
 Prefer machine ID, cloud instance ID and hardware UUID where available. Hostname and IP are mutable and are not sufficient as permanent identity. If confidence is low, flag a possible duplicate rather than silently merging.

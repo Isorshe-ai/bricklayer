@@ -107,3 +107,16 @@ func TestConfiguredCORSOriginsRejectPathsAndWildcards(t *testing.T) {
 		}
 	}
 }
+
+func TestValidEnvironmentSlug(t *testing.T) {
+	for _, slug := range []string{"production", "staging-west-2", "dev01"} {
+		if !validEnvironmentSlug(slug) {
+			t.Errorf("expected %q to be a valid environment slug", slug)
+		}
+	}
+	for _, slug := range []string{"", "-staging", "staging-", "staging--west", "Staging", "staging_west"} {
+		if validEnvironmentSlug(slug) {
+			t.Errorf("expected %q to be rejected as an environment slug", slug)
+		}
+	}
+}

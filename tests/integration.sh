@@ -2,6 +2,7 @@
 set -eu
 
 api="${BRICKLAYER_API_URL:-http://localhost:8080}"
+run_id="$(date +%s)-$$"
 : "${BRICKLAYER_BOOTSTRAP_EMAIL:?Set BRICKLAYER_BOOTSTRAP_EMAIL}"
 : "${BRICKLAYER_BOOTSTRAP_PASSWORD:?Set BRICKLAYER_BOOTSTRAP_PASSWORD}"
 : "${BRICKLAYER_APPROVER_EMAIL:?Set BRICKLAYER_APPROVER_EMAIL}"
@@ -15,6 +16,12 @@ approver_login="$(python3 -c 'import json,os; print(json.dumps({"email":os.envir
 curl -fsS -c "$owner_cookie" -H 'Content-Type: application/json' \
   -d "$owner_login" \
   "$api/api/v1/auth/login" >/dev/null
+
+integration_slug="integration-$(date +%s)-$$"
+integration_environment_payload="$(INTEGRATION_SLUG="$integration_slug" python3 -c 'import json,os; slug=os.environ["INTEGRATION_SLUG"]; print(json.dumps({"name":"Integration "+slug,"slug":slug,"environment_type":"development"}))')"
+created_environment="$(curl -fsS -b "$owner_cookie" -H 'Content-Type: application/json' \
+  -d "$integration_environment_payload" "$api/api/v1/environments")"
+printf '%s' "$created_environment" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; assert d["slug"].startswith("integration-") and d["environment_type"]=="development"'
 
 token="$(curl -fsS -b "$owner_cookie" -H 'Content-Type: application/json' \
   -d '{"environment_id":"00000000-0000-0000-0000-000000000002","expires_in_seconds":3600}' \
@@ -42,6 +49,9 @@ plan="$(curl -fsS -b "$owner_cookie" -H 'Content-Type: application/json' \
   "$api/api/v1/findings/$finding_id/remediation-plans")"
 plan_id="$(printf '%s' "$plan" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["id"])')"
 plan_version="$(printf '%s' "$plan" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["plan_version"])')"
+plan_list="$(curl -fsS -b "$owner_cookie" "$api/api/v1/remediation-plans")"
+printf '%s' "$plan_list" | EXPECTED_PLAN="$plan_id" EXPECTED_CREATOR="$BRICKLAYER_BOOTSTRAP_EMAIL" \
+  python3 -c 'import json,os,sys; plans=json.load(sys.stdin)["data"]; assert any(p["id"]==os.environ["EXPECTED_PLAN"] and p["creator"]==os.environ["EXPECTED_CREATOR"] for p in plans)'
 
 if curl -sS -o /dev/null -w '%{http_code}' -b "$owner_cookie" -H 'Idempotency-Key: integration-unapproved' \
   -H 'Content-Type: application/json' -d '{"plan_version":'"$plan_version"'}' \
@@ -65,10 +75,25 @@ curl -fsS -b "$approver_cookie" -H 'Content-Type: application/json' \
   -d '{"plan_version":'"$plan_version"',"comment":"Integration test approval"}' \
   "$api/api/v1/remediation-plans/$plan_id/approve" >/dev/null
 
-first="$(curl -fsS -b "$approver_cookie" -H 'Idempotency-Key: integration-approved-001' \
+rejected_plan="$(curl -fsS -b "$owner_cookie" -H 'Content-Type: application/json' \
+  -d '{"adapter":"native","action_type":"ssh.disable_password_authentication","parameters":{"target":"/etc/ssh/sshd_config","setting":"PasswordAuthentication","value":"no"},"expected_outcome":{"setting":"PasswordAuthentication","value":"no"}}' \
+  "$api/api/v1/findings/$finding_id/remediation-plans")"
+rejected_plan_id="$(printf '%s' "$rejected_plan" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["id"])')"
+rejected_plan_version="$(printf '%s' "$rejected_plan" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["plan_version"])')"
+curl -fsS -b "$approver_cookie" -H 'Content-Type: application/json' \
+  -d '{"plan_version":'"$rejected_plan_version"',"comment":"Integration test rejection"}' \
+  "$api/api/v1/remediation-plans/$rejected_plan_id/reject" >/dev/null
+rejected_status="$(curl -fsS -b "$owner_cookie" "$api/api/v1/remediation-plans" |
+  EXPECTED_PLAN="$rejected_plan_id" python3 -c 'import json,os,sys; plans=json.load(sys.stdin)["data"]; print(next(p["status"] for p in plans if p["id"]==os.environ["EXPECTED_PLAN"]))')"
+if [ "$rejected_status" != "rejected" ]; then
+  printf 'rejected plan was reported as %s\n' "$rejected_status" >&2
+  exit 1
+fi
+
+first="$(curl -fsS -b "$approver_cookie" -H "Idempotency-Key: integration-approved-$run_id" \
   -H 'Content-Type: application/json' -d '{"plan_version":'"$plan_version"'}' \
   "$api/api/v1/remediation-plans/$plan_id/execute")"
-second="$(curl -fsS -b "$approver_cookie" -H 'Idempotency-Key: integration-approved-001' \
+second="$(curl -fsS -b "$approver_cookie" -H "Idempotency-Key: integration-approved-$run_id" \
   -H 'Content-Type: application/json' -d '{"plan_version":'"$plan_version"'}' \
   "$api/api/v1/remediation-plans/$plan_id/execute")"
 

@@ -217,6 +217,27 @@ func id(prefix string) string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", full[0:4], full[4:6], full[6:8], full[8:10], full[10:16])
 }
 
+func validEnvironmentSlug(slug string) bool {
+	if slug == "" || slug[0] == '-' || slug[len(slug)-1] == '-' {
+		return false
+	}
+	lastWasHyphen := false
+	for _, char := range slug {
+		if char == '-' {
+			if lastWasHyphen {
+				return false
+			}
+			lastWasHyphen = true
+			continue
+		}
+		if (char < 'a' || char > 'z') && (char < '0' || char > '9') {
+			return false
+		}
+		lastWasHyphen = false
+	}
+	return true
+}
+
 func requestID(r *http.Request) string {
 	if v := r.Header.Get("X-Request-ID"); v != "" {
 		return v
@@ -950,78 +971,7 @@ func main() {
 		writeJSON(w, r, http.StatusOK, map[string]interface{}{"id": agentID, "status": "revoked", "revoked": true})
 	})
 
-	mux.HandleFunc("/api/v1/discovery/ssh", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeError(w, r, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Method not allowed.", nil)
-			return
-		}
-		user, ok := s.requireAuth(w, r)
-		if !ok {
-			return
-		}
-		var payload struct {
-			Name                string `json:"name"`
-			EnvironmentID       string `json:"environment_id"`
-			Hostname            string `json:"hostname"`
-			Address             string `json:"address"`
-			Port                int    `json:"port"`
-			Username            string `json:"username"`
-			CredentialReference string `json:"credential_reference"`
-			KnownHostKey        string `json:"known_host_key"`
-		}
-		if !decode(w, r, &payload) {
-			return
-		}
-		if payload.Name == "" || payload.EnvironmentID == "" || payload.Hostname == "" || payload.Username == "" || payload.CredentialReference == "" {
-			writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "Name, environment, hostname, username, and credential reference are required.", nil)
-			return
-		}
-		payload.KnownHostKey = strings.TrimSpace(payload.KnownHostKey)
-		if payload.KnownHostKey == "" {
-			writeError(w, r, http.StatusBadRequest, "HOST_KEY_REQUIRED", "A verified known-host key is required.", nil)
-			return
-		}
-		if payload.Port == 0 {
-			payload.Port = 22
-		}
-		var count int
-		if err := s.db.QueryRow(r.Context(),
-			`SELECT count(*) FROM environments WHERE id=$1 AND organisation_id=$2`,
-			payload.EnvironmentID, user.OrganisationID).Scan(&count); err != nil || count != 1 {
-			writeError(w, r, http.StatusForbidden, "FORBIDDEN", "Environment does not belong to your organisation.", nil)
-			return
-		}
-		targetID := id("ssh")
-		_, err := s.db.Exec(r.Context(),
-			`INSERT INTO ssh_targets (id,organisation_id,environment_id,name,hostname,address,port,username,credential_reference,known_host_key)
-			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-			targetID, user.OrganisationID, payload.EnvironmentID, payload.Name, payload.Hostname, payload.Address, payload.Port, payload.Username, payload.CredentialReference, payload.KnownHostKey)
-		if err != nil {
-			writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to register SSH target.", nil)
-			return
-		}
-		resourceID := id("res")
-		_, err = s.db.Exec(r.Context(),
-			`INSERT INTO resources (id,organisation_id,environment_id,name,hostname,primary_ip,discovery_method,status,metadata,last_discovery)
-			 VALUES ($1,$2,$3,$4,$5,$6,'ssh','stale','{}',NOW())`,
-			resourceID, user.OrganisationID, payload.EnvironmentID, payload.Name, payload.Hostname, payload.Address)
-		if err != nil {
-			writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to create SSH resource.", nil)
-			return
-		}
-		target, _ := json.Marshal(map[string]interface{}{"target_id": targetID, "hostname": payload.Hostname, "port": payload.Port, "username": payload.Username, "known_host_key": payload.KnownHostKey})
-		jobID := id("job")
-		_, err = s.db.Exec(r.Context(),
-			`INSERT INTO discovery_jobs (id,organisation_id,environment_id,resource_id,discovery_method,status,target)
-			 VALUES ($1,$2,$3,$4,'ssh','queued',$5)`,
-			jobID, user.OrganisationID, payload.EnvironmentID, resourceID, target)
-		if err != nil {
-			writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to queue SSH discovery.", nil)
-			return
-		}
-		s.auditEvent(user.Email, "discovery.ssh_queued", "discovery_job", jobID, requestID(r), map[string]string{"hostname": payload.Hostname})
-		writeJSON(w, r, http.StatusAccepted, map[string]interface{}{"id": jobID, "resource_id": resourceID, "target_id": targetID, "status": "queued"})
-	})
+	mux.HandleFunc("/api/v1/discovery/ssh", s.handleSSHDiscovery)
 
 	mux.HandleFunc("/api/v1/discovery/jobs", func(w http.ResponseWriter, r *http.Request) {
 		user, ok := s.requireAuth(w, r)
@@ -1285,18 +1235,29 @@ func main() {
 			if !decode(w, r, &v) {
 				return
 			}
+			v.Name = strings.TrimSpace(v.Name)
+			v.Slug = strings.ToLower(strings.TrimSpace(v.Slug))
+			v.Type = strings.TrimSpace(v.Type)
+			if v.Name == "" || !validEnvironmentSlug(v.Slug) || v.Type == "" {
+				writeError(w, r, http.StatusBadRequest, "INVALID_ENVIRONMENT", "A name, lowercase URL-safe slug, and environment type are required.", nil)
+				return
+			}
 			v.ID = id("env")
 			v.CreatedAt = time.Now().UTC()
-			s.mu.Lock()
-			s.environments[v.ID] = v
-			s.auditEvent("admin", "environment.created", "environment", v.ID, requestID(r), map[string]string{"name": v.Name})
-			s.mu.Unlock()
 			if s.db != nil {
-				_, _ = s.db.Exec(r.Context(),
+				_, err := s.db.Exec(r.Context(),
 					`INSERT INTO environments (id,organisation_id,name,slug,environment_type)
 					 VALUES ($1,$2,$3,$4,$5)`,
 					v.ID, user.OrganisationID, v.Name, v.Slug, v.Type)
+				if err != nil {
+					writeError(w, r, http.StatusConflict, "ENVIRONMENT_CREATE_FAILED", "Environment could not be created; verify its slug is unique.", nil)
+					return
+				}
 			}
+			s.mu.Lock()
+			s.environments[v.ID] = v
+			s.mu.Unlock()
+			s.auditEvent(user.Email, "environment.created", "environment", v.ID, requestID(r), map[string]string{"name": v.Name})
 			writeJSON(w, r, 201, v)
 		default:
 			writeError(w, r, 405, "METHOD_NOT_ALLOWED", "Method not allowed", nil)
@@ -1363,53 +1324,6 @@ func main() {
 		}
 	})
 
-	mux.HandleFunc("/api/v1/resources/ssh", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeError(w, r, 405, "METHOD_NOT_ALLOWED", "Method not allowed", nil)
-			return
-		}
-		user, ok := s.requireAuth(w, r)
-		if !ok {
-			return
-		}
-		var v struct {
-			Name          string `json:"name"`
-			EnvironmentID string `json:"environment_id"`
-			Hostname      string `json:"hostname"`
-			Address       string `json:"address"`
-			Port          int    `json:"port"`
-			Username      string `json:"username"`
-		}
-		if !decode(w, r, &v) {
-			return
-		}
-		if v.Name == "" || v.Hostname == "" || v.EnvironmentID == "" {
-			writeError(w, r, 400, "INVALID_REQUEST", "name, hostname and environment_id are required", nil)
-			return
-		}
-		if s.db != nil {
-			var count int
-			if err := s.db.QueryRow(r.Context(),
-				`SELECT count(*) FROM environments WHERE id=$1 AND organisation_id=$2`,
-				v.EnvironmentID, user.OrganisationID).Scan(&count); err != nil || count != 1 {
-				writeError(w, r, http.StatusForbidden, "FORBIDDEN", "Environment does not belong to your organisation.", nil)
-				return
-			}
-		}
-		res := Resource{ID: id("res"), EnvironmentID: v.EnvironmentID, Name: v.Name, Hostname: v.Hostname, Address: v.Address, Status: "healthy", LastDiscovery: time.Now().UTC()}
-		s.mu.Lock()
-		s.resources[res.ID] = res
-		s.auditEvent("admin", "resource.onboarded", "resource", res.ID, requestID(r), map[string]string{"method": "ssh", "hostname": v.Hostname})
-		s.mu.Unlock()
-		if s.db != nil {
-			metadata, _ := json.Marshal(map[string]string{"method": "ssh", "username": v.Username})
-			_, _ = s.db.Exec(r.Context(),
-				`INSERT INTO resources (id,organisation_id,environment_id,name,hostname,primary_ip,discovery_method,status,metadata,last_discovery)
-				 VALUES ($1,$2,$3,$4,$5,$6,'ssh','healthy',$7,$8)`,
-				res.ID, "00000000-0000-0000-0000-000000000001", res.EnvironmentID, res.Name, res.Hostname, res.Address, metadata, res.LastDiscovery)
-		}
-		writeJSON(w, r, 201, res)
-	})
 	mux.HandleFunc("/api/v1/resources", func(w http.ResponseWriter, r *http.Request) {
 		user, ok := s.requireAuth(w, r)
 		if !ok {
@@ -1872,8 +1786,11 @@ func main() {
 			return
 		}
 		rows, err := s.db.Query(r.Context(),
-			`SELECT id::text,finding_id::text,resource_id::text,adapter,action_type,plan_version,parameters,expected_outcome,status,expires_at
-			 FROM remediation_plans WHERE organisation_id=$1 ORDER BY created_at DESC`,
+			`SELECT p.id::text,p.finding_id::text,p.resource_id::text,p.adapter,p.action_type,p.plan_version,
+			        p.parameters,p.expected_outcome,p.status,p.expires_at,COALESCE(u.email,'')
+			 FROM remediation_plans p
+			 LEFT JOIN users u ON u.id=p.creator_id
+			 WHERE p.organisation_id=$1 ORDER BY p.created_at DESC`,
 			user.OrganisationID)
 		if err != nil {
 			writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to list remediation plans.", nil)
@@ -1882,15 +1799,15 @@ func main() {
 		defer rows.Close()
 		out := make([]interface{}, 0)
 		for rows.Next() {
-			var id, findingID, resourceID, adapter, action, status string
+			var id, findingID, resourceID, adapter, action, status, creator string
 			var version int
 			var parametersJSON, expectedJSON []byte
 			var expires time.Time
-			if err := rows.Scan(&id, &findingID, &resourceID, &adapter, &action, &version, &parametersJSON, &expectedJSON, &status, &expires); err == nil {
+			if err := rows.Scan(&id, &findingID, &resourceID, &adapter, &action, &version, &parametersJSON, &expectedJSON, &status, &expires, &creator); err == nil {
 				var parameters, expected interface{}
 				_ = json.Unmarshal(parametersJSON, &parameters)
 				_ = json.Unmarshal(expectedJSON, &expected)
-				out = append(out, map[string]interface{}{"id": id, "finding_id": findingID, "resource_id": resourceID, "adapter": adapter, "action_type": action, "plan_version": version, "parameters": parameters, "expected_outcome": expected, "status": status, "expires_at": expires})
+				out = append(out, map[string]interface{}{"id": id, "finding_id": findingID, "resource_id": resourceID, "adapter": adapter, "action_type": action, "plan_version": version, "parameters": parameters, "expected_outcome": expected, "status": status, "expires_at": expires, "creator": creator})
 			}
 		}
 		writeJSON(w, r, http.StatusOK, out)
@@ -1948,6 +1865,12 @@ func main() {
 			writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "Plan not found.", nil)
 			return
 		}
+		if action == "approve" || action == "reject" {
+			if r.Method != http.MethodPost {
+				writeError(w, r, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Method not allowed.", nil)
+				return
+			}
+		}
 		p.ID = pid
 		_ = json.Unmarshal(parametersJSON, &p.Parameters)
 		_ = json.Unmarshal(expectedJSON, &p.ExpectedOutcome)
@@ -1978,20 +1901,43 @@ func main() {
 				writeError(w, r, http.StatusConflict, "APPROVAL_EXPIRED", "The plan has expired.", nil)
 				return
 			}
+			if p.Status != "awaiting_approval" {
+				writeError(w, r, http.StatusConflict, "PLAN_NOT_PENDING", "Only plans awaiting approval can be approved.", nil)
+				return
+			}
 			a := Approval{Approver: user.Email, Decision: "approved", Comment: v.Comment, PlanVersion: p.Version, DecidedAt: time.Now().UTC()}
 			p.Approval = &a
 			p.Status = "approved"
+			tx, err := s.db.Begin(r.Context())
+			if err != nil {
+				writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to record approval.", nil)
+				return
+			}
+			defer tx.Rollback(r.Context())
+			_, err = tx.Exec(r.Context(),
+				`INSERT INTO approvals (plan_id,plan_version,approver_id,decision,comment,decided_at)
+				 VALUES ($1,$2,$3,'approved',$4,$5)`,
+				pid, p.Version, user.ID, a.Comment, a.DecidedAt)
+			if err != nil {
+				writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to record approval.", nil)
+				return
+			}
+			tag, err := tx.Exec(r.Context(),
+				`UPDATE remediation_plans SET status='approved'
+				 WHERE id=$1 AND organisation_id=$2 AND status='awaiting_approval' AND plan_version=$3`,
+				pid, user.OrganisationID, p.Version)
+			if err != nil || tag.RowsAffected() != 1 {
+				writeError(w, r, http.StatusConflict, "PLAN_CHANGED", "The plan changed before approval could be recorded.", nil)
+				return
+			}
+			if err := tx.Commit(r.Context()); err != nil {
+				writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to commit approval.", nil)
+				return
+			}
 			s.mu.Lock()
 			s.plans[pid] = p
-			s.auditEvent(user.Email, "remediation.approved", "remediation_plan", pid, requestID(r), map[string]int{"plan_version": p.Version})
 			s.mu.Unlock()
-			if s.db != nil {
-				_, _ = s.db.Exec(r.Context(),
-					`INSERT INTO approvals (plan_id,plan_version,approver_id,decision,comment,decided_at)
-					 VALUES ($1,$2,$3,'approved',$4,$5)`,
-					pid, p.Version, user.ID, a.Comment, a.DecidedAt)
-				_, _ = s.db.Exec(r.Context(), `UPDATE remediation_plans SET status='approved' WHERE id=$1`, pid)
-			}
+			s.auditEvent(user.Email, "remediation.approved", "remediation_plan", pid, requestID(r), map[string]int{"plan_version": p.Version})
 			writeJSON(w, r, 200, p)
 			return
 		}
@@ -2003,21 +1949,48 @@ func main() {
 			if !decode(w, r, &v) {
 				return
 			}
+			if user.Role != "owner" && user.Role != "administrator" && user.Role != "approver" {
+				writeError(w, r, http.StatusForbidden, "FORBIDDEN", "Approver role or higher is required.", nil)
+				return
+			}
 			if v.PlanVersion != p.Version {
 				writeError(w, r, http.StatusConflict, "PLAN_CHANGED", "Plan version mismatch.", nil)
 				return
 			}
+			if p.Status != "awaiting_approval" {
+				writeError(w, r, http.StatusConflict, "PLAN_NOT_PENDING", "Only plans awaiting approval can be rejected.", nil)
+				return
+			}
 			p.Status = "rejected"
+			tx, err := s.db.Begin(r.Context())
+			if err != nil {
+				writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to record rejection.", nil)
+				return
+			}
+			defer tx.Rollback(r.Context())
+			_, err = tx.Exec(r.Context(),
+				`INSERT INTO approvals (plan_id,plan_version,approver_id,decision,comment,decided_at)
+				 VALUES ($1,$2,$3,'rejected',$4,NOW())`,
+				pid, p.Version, user.ID, v.Comment)
+			if err != nil {
+				writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to record rejection.", nil)
+				return
+			}
+			tag, err := tx.Exec(r.Context(),
+				`UPDATE remediation_plans SET status='rejected'
+				 WHERE id=$1 AND organisation_id=$2 AND status='awaiting_approval' AND plan_version=$3`,
+				pid, user.OrganisationID, p.Version)
+			if err != nil || tag.RowsAffected() != 1 {
+				writeError(w, r, http.StatusConflict, "PLAN_CHANGED", "The plan changed before rejection could be recorded.", nil)
+				return
+			}
+			if err := tx.Commit(r.Context()); err != nil {
+				writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to commit rejection.", nil)
+				return
+			}
 			s.mu.Lock()
 			s.plans[pid] = p
 			s.mu.Unlock()
-			if s.db != nil {
-				_, _ = s.db.Exec(r.Context(),
-					`INSERT INTO approvals (plan_id,plan_version,approver_id,decision,comment,decided_at)
-					 VALUES ($1,$2,$3,'rejected',$4,NOW())`,
-					pid, p.Version, user.ID, v.Comment)
-				_, _ = s.db.Exec(r.Context(), `UPDATE remediation_plans SET status='rejected' WHERE id=$1`, pid)
-			}
 			s.auditEvent(user.Email, "remediation.rejected", "remediation_plan", pid, requestID(r), map[string]string{"comment": v.Comment})
 			writeJSON(w, r, http.StatusOK, p)
 			return

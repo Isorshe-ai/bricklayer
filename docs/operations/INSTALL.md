@@ -34,4 +34,4 @@ BRICKLAYER_APPROVER_PASSWORD=<strong-secret>
 BRICKLAYER_ALLOWED_ORIGINS=https://bricklayer.example.com
 ```
 
-Set `BRICKLAYER_ALLOWED_ORIGINS` to the exact browser origins serving the UI. Do not expose PostgreSQL directly to untrusted networks. Production use is not yet recommended because SSH discovery, password lifecycle, and several other security/reliability controls remain incomplete.
+Set `BRICKLAYER_ALLOWED_ORIGINS` to the exact browser origins serving the UI. Do not expose PostgreSQL directly to untrusted networks. Production use is not yet recommended: SSH discovery currently has a minimal Linux collector, while password lifecycle, CSRF protection, durable job processing, and several other security/reliability controls remain incomplete.
