@@ -50,6 +50,27 @@ paths:
     get:
       responses:
         "200": {description: Baselines}
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, state]
+              properties:
+                name: {type: string, maxLength: 128}
+                description: {type: string, maxLength: 1024}
+                resource_type: {type: string, enum: [linux_server], default: linux_server}
+                environment_id: {type: string, format: uuid}
+                state:
+                  type: object
+                  minProperties: 1
+                  maxProperties: 64
+                  additionalProperties: {type: string, maxLength: 256}
+      responses:
+        "201": {description: Baseline created}
+        "400": {description: Invalid baseline}
   /policies:
     get:
       responses:
@@ -111,9 +132,20 @@ paths:
         "200": {description: Resources}
   /policies/evaluate:
     post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [resource_id]
+              properties:
+                resource_id: {type: string, format: uuid}
+                policy_id: {type: string, format: uuid}
       responses:
-        "201": {description: Policy evaluation created a finding}
-        "200": {description: Policy evaluation is compliant}
+        "200": {description: Enabled policy versions and applicable baselines evaluated; findings created or resolved}
+        "400": {description: Invalid evaluation request}
+        "404": {description: Selected enabled policy not found}
   /findings:
     get:
       responses:

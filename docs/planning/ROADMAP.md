@@ -63,15 +63,15 @@ Exit: both onboarding methods discover supported Linux servers.
 Exit: operators can inspect infrastructure state across environments.
 
 ### M4 — Baselines and drift
-- [ ] Policy schema.
-- [ ] Baseline schema.
-- [ ] Policy versioning.
-- [ ] Evaluation engine.
-- [ ] Baseline comparison.
-- [ ] Drift detection.
-- [ ] Finding lifecycle and deduplication.
-- [ ] Initial Linux policies.
-- [ ] Findings UI and tests.
+- [x] Policy schema.
+- [x] Baseline schema.
+- [x] Policy versioning.
+- [x] Evaluation engine for stored `equals` rules.
+- [x] Environment-scoped and global baseline comparison.
+- [x] Drift detection.
+- [x] Finding lifecycle and deduplication.
+- [x] Initial Linux policies.
+- [x] Findings UI and integration tests.
 
 Exit: an intentional configuration change generates a finding with evidence.
 

@@ -22,9 +22,11 @@ integration_environment_payload="$(INTEGRATION_SLUG="$integration_slug" python3 
 created_environment="$(curl -fsS -b "$owner_cookie" -H 'Content-Type: application/json' \
   -d "$integration_environment_payload" "$api/api/v1/environments")"
 printf '%s' "$created_environment" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; assert d["slug"].startswith("integration-") and d["environment_type"]=="development"'
+integration_environment_id="$(printf '%s' "$created_environment" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["id"])')"
 
+enrollment_payload="$(INTEGRATION_ENVIRONMENT_ID="$integration_environment_id" python3 -c 'import json,os; print(json.dumps({"environment_id":os.environ["INTEGRATION_ENVIRONMENT_ID"],"expires_in_seconds":3600}))')"
 token="$(curl -fsS -b "$owner_cookie" -H 'Content-Type: application/json' \
-  -d '{"environment_id":"00000000-0000-0000-0000-000000000002","expires_in_seconds":3600}' \
+  -d "$enrollment_payload" \
   "$api/api/v1/agents/enrollment-tokens" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["token"])')"
 
 enrollment="$(curl -fsS -H 'Content-Type: application/json' \
@@ -34,15 +36,69 @@ resource_id="$(printf '%s' "$enrollment" | python3 -c 'import json,sys; print(js
 credential="$(printf '%s' "$enrollment" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["credential"])')"
 
 curl -fsS -H "X-Agent-Credential: $credential" -H 'Content-Type: application/json' \
-  -d '{"observations":[{"type":"security","key":"PasswordAuthentication","value":"yes"}]}' \
+  -d '{"observations":[{"type":"security","key":"PasswordAuthentication","value":"yes"},{"type":"security","key":"ClientAliveInterval","value":"30"}]}' \
   "$api/api/v1/agents/observations" >/dev/null
 
 curl -fsS -b "$owner_cookie" -H 'Content-Type: application/json' \
   -d '{"resource_id":"'"$resource_id"'","policy_id":"00000000-0000-0000-0000-000000000101"}' \
   "$api/api/v1/policies/evaluate" >/dev/null
 
+baseline_name="integration-baseline-$run_id"
+baseline_payload="$(BASELINE_NAME="$baseline_name" BASELINE_ENVIRONMENT="$integration_environment_id" python3 -c 'import json,os; print(json.dumps({"name":os.environ["BASELINE_NAME"],"description":"Integration baseline","environment_id":os.environ["BASELINE_ENVIRONMENT"],"state":{"PasswordAuthentication":"no","ClientAliveInterval":"60"}}))')"
+baseline="$(curl -fsS -b "$owner_cookie" -H 'Content-Type: application/json' \
+  -d "$baseline_payload" "$api/api/v1/baselines")"
+baseline_id="$(printf '%s' "$baseline" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["id"])')"
+evaluation="$(curl -fsS -b "$owner_cookie" -H 'Content-Type: application/json' \
+  -d '{"resource_id":"'"$resource_id"'"}' "$api/api/v1/policies/evaluate")"
+printf '%s' "$evaluation" | EXPECTED_BASELINE="$baseline_id" python3 -c '
+import json,os,sys
+results=json.load(sys.stdin)["data"]["results"]
+assert any(r.get("policy_id")=="00000000-0000-0000-0000-000000000101" and r["status"]=="finding" and r.get("policy_version_id") for r in results)
+assert any(r.get("baseline_id")==os.environ["EXPECTED_BASELINE"] and r.get("setting")=="PasswordAuthentication" and r["status"]=="covered_by_policy" for r in results)
+assert any(r.get("baseline_id")==os.environ["EXPECTED_BASELINE"] and r.get("setting")=="ClientAliveInterval" and r["status"]=="finding" and r.get("finding_id") for r in results)
+'
+baseline_finding_id="$(printf '%s' "$evaluation" | EXPECTED_BASELINE="$baseline_id" python3 -c 'import json,os,sys; results=json.load(sys.stdin)["data"]["results"]; print(next(r["finding_id"] for r in results if r.get("baseline_id")==os.environ["EXPECTED_BASELINE"] and r.get("setting")=="ClientAliveInterval"))')"
+
 finding_id="$(curl -fsS -b "$owner_cookie" "$api/api/v1/findings" |
-  python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; print(next(x["id"] for x in d if x["resource_id"]==sys.argv[1]))' "$resource_id")"
+  python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; print(next(x["id"] for x in d if x["resource_id"]==sys.argv[1] and x.get("evidence",{}).get("setting")=="PasswordAuthentication"))' "$resource_id")"
+
+curl -fsS -H "X-Agent-Credential: $credential" -H 'Content-Type: application/json' \
+  -d '{"observations":[{"type":"security","key":"ClientAliveInterval","value":"60"}]}' \
+  "$api/api/v1/agents/observations" >/dev/null
+resolved_evaluation="$(curl -fsS -b "$owner_cookie" -H 'Content-Type: application/json' \
+  -d '{"resource_id":"'"$resource_id"'"}' "$api/api/v1/policies/evaluate")"
+printf '%s' "$resolved_evaluation" | EXPECTED_BASELINE="$baseline_id" python3 -c 'import json,os,sys; results=json.load(sys.stdin)["data"]["results"]; assert any(r.get("baseline_id")==os.environ["EXPECTED_BASELINE"] and r.get("setting")=="ClientAliveInterval" and r["status"]=="compliant" for r in results)'
+resolved_status="$(curl -fsS -b "$owner_cookie" "$api/api/v1/findings" |
+  EXPECTED_FINDING="$baseline_finding_id" python3 -c 'import json,os,sys; findings=json.load(sys.stdin)["data"]; print(next(x["status"] for x in findings if x["id"]==os.environ["EXPECTED_FINDING"]))')"
+if [ "$resolved_status" != "resolved" ]; then
+  printf 'compliant baseline drift was reported as %s\n' "$resolved_status" >&2
+  exit 1
+fi
+
+curl -fsS -H "X-Agent-Credential: $credential" -H 'Content-Type: application/json' \
+  -d '{"observations":[{"type":"security","key":"ClientAliveInterval","value":"30"}]}' \
+  "$api/api/v1/agents/observations" >/dev/null
+reopened_evaluation="$(curl -fsS -b "$owner_cookie" -H 'Content-Type: application/json' \
+  -d '{"resource_id":"'"$resource_id"'"}' "$api/api/v1/policies/evaluate")"
+printf '%s' "$reopened_evaluation" | EXPECTED_BASELINE="$baseline_id" python3 -c 'import json,os,sys; results=json.load(sys.stdin)["data"]["results"]; assert any(r.get("baseline_id")==os.environ["EXPECTED_BASELINE"] and r.get("setting")=="ClientAliveInterval" and r["status"]=="finding" for r in results)'
+reopened_finding_id="$(printf '%s' "$reopened_evaluation" | EXPECTED_BASELINE="$baseline_id" python3 -c 'import json,os,sys; results=json.load(sys.stdin)["data"]["results"]; print(next(r["finding_id"] for r in results if r.get("baseline_id")==os.environ["EXPECTED_BASELINE"] and r.get("setting")=="ClientAliveInterval"))')"
+if [ "$reopened_finding_id" = "$baseline_finding_id" ]; then
+  printf 'a new finding cycle reused the resolved finding record\n' >&2
+  exit 1
+fi
+
+curl -fsS -H "X-Agent-Credential: $credential" -H 'Content-Type: application/json' \
+  -d '{"observations":[{"type":"security","key":"ClientAliveInterval","value":"60"}]}' \
+  "$api/api/v1/agents/observations" >/dev/null
+second_resolved_evaluation="$(curl -fsS -b "$owner_cookie" -H 'Content-Type: application/json' \
+  -d '{"resource_id":"'"$resource_id"'"}' "$api/api/v1/policies/evaluate")"
+printf '%s' "$second_resolved_evaluation" | EXPECTED_BASELINE="$baseline_id" python3 -c 'import json,os,sys; results=json.load(sys.stdin)["data"]["results"]; assert any(r.get("baseline_id")==os.environ["EXPECTED_BASELINE"] and r.get("setting")=="ClientAliveInterval" and r["status"]=="compliant" for r in results)'
+second_resolved_status="$(curl -fsS -b "$owner_cookie" "$api/api/v1/findings" |
+  EXPECTED_FINDING="$reopened_finding_id" python3 -c 'import json,os,sys; findings=json.load(sys.stdin)["data"]; print(next(x["status"] for x in findings if x["id"]==os.environ["EXPECTED_FINDING"]))')"
+if [ "$second_resolved_status" != "resolved" ]; then
+  printf 'reopened baseline drift was reported as %s\n' "$second_resolved_status" >&2
+  exit 1
+fi
 
 plan="$(curl -fsS -b "$owner_cookie" -H 'Content-Type: application/json' \
   -d '{"adapter":"native","action_type":"ssh.disable_password_authentication","parameters":{"target":"/etc/ssh/sshd_config","setting":"PasswordAuthentication","value":"no"},"expected_outcome":{"setting":"PasswordAuthentication","value":"no"}}' \

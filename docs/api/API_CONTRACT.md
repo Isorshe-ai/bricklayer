@@ -90,13 +90,9 @@ Agent endpoints use agent-specific authentication. An agent must only access tas
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/baselines` | List baselines |
-| POST | `/baselines` | Create baseline |
-| GET | `/baselines/{id}` | Get baseline |
-| PATCH | `/baselines/{id}` | Update baseline |
+| POST | `/baselines` | Create an environment-scoped or global Linux baseline |
 | GET | `/policies` | List policies |
-| POST | `/policies` | Create policy |
-| POST | `/policies/{id}/versions` | Publish policy version |
-| POST | `/policies/evaluate` | Trigger evaluation |
+| POST | `/policies/evaluate` | Evaluate enabled stored policy versions and applicable baselines |
 | GET | `/findings` | List findings |
 | GET | `/findings/{id}` | Finding detail |
 | PATCH | `/findings/{id}` | Update status/assignment |
@@ -157,6 +153,23 @@ Execution requires an `Idempotency-Key` header.
 ```
 
 Provide exactly one of `password` or `private_key`; encrypted private keys may also include `passphrase`. Bricklayer uses the credential only for this request and never stores it in the target or job record. The supplied OpenSSH public key is pinned for the connection. The request returns a completed discovery job and normalized resource observations, or a failed job identifier with an actionable error. Use HTTPS outside local development.
+
+### Create baseline
+
+```json
+{
+  "name": "Linux secure SSH",
+  "description": "Required SSH daemon settings",
+  "resource_type": "linux_server",
+  "environment_id": "environment-uuid",
+  "state": {
+    "PasswordAuthentication": "no",
+    "PermitRootLogin": "no"
+  }
+}
+```
+
+`environment_id` is optional; when omitted, the baseline applies to all environments. Baselines currently support Linux servers and up to 64 string-valued settings. Evaluation compares the latest observation for each setting. A mismatch creates an evidence-backed finding; a later compliant observation resolves it. An identical enabled policy covers the same baseline setting to avoid duplicate findings.
 
 ### Agent observations
 

@@ -9,7 +9,8 @@ type Environment = { id:string; name:string; slug:string; environment_type:strin
 type Agent = { id:string; name:string; agent_version:string; status:string; last_seen_at:string; resource_id:string }
 type DiscoveryJob = { id:string; discovery_method:string; status:string; resource_id?:string; error_summary?:string; created_at:string }
 type Policy = { id:string; name:string; description:string; category:string; severity:string; status:string }
-type Baseline = { id:string; name:string; description:string; state:Record<string,string>; status:string }
+type Baseline = { id:string; name:string; description:string; resource_type:string; environment_id?:string; state:Record<string,string>; status:string }
+type Evaluation = { results:Array<{kind:string;status:string}> }
 type RemediationPlan = { id:string; finding_id:string; resource_id:string; creator:string; adapter:string; action_type:string; status:string; plan_version:number; expires_at:string }
 type Execution = { id:string; plan_id:string; status:string; adapter:string; output:string }
 
@@ -20,6 +21,11 @@ async function api<T>(path: string, options?: RequestInit): Promise<T> {
   const body = await response.json()
   if (!response.ok) throw new Error(body.error?.message || 'Request failed')
   return body.data as T
+}
+
+function isStringRecord(value: unknown): value is Record<string,string> {
+  return typeof value==='object' && value!==null && !Array.isArray(value) &&
+    Object.values(value).every(item=>typeof item==='string')
 }
 
 function App() {
@@ -40,6 +46,10 @@ function App() {
   const [environmentName,setEnvironmentName] = useState('')
   const [environmentSlug,setEnvironmentSlug] = useState('')
   const [environmentType,setEnvironmentType] = useState('production')
+  const [baselineName,setBaselineName] = useState('')
+  const [baselineDescription,setBaselineDescription] = useState('')
+  const [baselineEnvironment,setBaselineEnvironment] = useState('')
+  const [baselineState,setBaselineState] = useState('{\n  "PasswordAuthentication": "no",\n  "PermitRootLogin": "no"\n}')
   const [jobs,setJobs] = useState<DiscoveryJob[]>([])
   const [enrollmentToken,setEnrollmentToken] = useState('')
   const [knownHostKey,setKnownHostKey] = useState('')
@@ -120,9 +130,35 @@ function App() {
 
   const evaluate = async (resourceId:string) => {
     try {
-      await api<unknown>('/policies/evaluate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({resource_id:resourceId})})
-      setMessage('Policy evaluation complete'); await refresh()
+      const evaluation=await api<Evaluation>('/policies/evaluate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({resource_id:resourceId})})
+      const findingCount=evaluation.results.filter(result=>result.status==='finding').length
+      const inconclusiveCount=evaluation.results.filter(result=>result.status==='inconclusive').length
+      setMessage(`Evaluation complete: ${findingCount} finding(s), ${inconclusiveCount} inconclusive check(s).`)
+      await refresh()
     } catch(error){setMessage(error instanceof Error?error.message:'Evaluation failed')}
+  }
+
+  const createBaseline = async (event:React.FormEvent) => {
+    event.preventDefault()
+    let parsedState:unknown
+    try {parsedState=JSON.parse(baselineState)} catch {setMessage('Baseline state must be valid JSON');return}
+    if(!isStringRecord(parsedState) || Object.keys(parsedState).length===0){
+      setMessage('Baseline state must be a non-empty JSON object with string values')
+      return
+    }
+    try {
+      await api<Baseline>('/baselines',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+        name:baselineName,
+        description:baselineDescription,
+        resource_type:'linux_server',
+        environment_id:baselineEnvironment,
+        state:parsedState,
+      })})
+      setBaselineName('')
+      setBaselineDescription('')
+      setMessage('Baseline created and included in resource evaluation')
+      await refresh()
+    } catch(error){setMessage(error instanceof Error?error.message:'Unable to create baseline')}
   }
 
   const createEnrollmentToken = async () => {
@@ -256,7 +292,7 @@ function App() {
         </section>
         <section className="panel findings" id="findings">
           <div className="panel-title"><div><p className="eyebrow">Security posture</p><h2>Findings</h2></div></div>
-          {findings.length===0?<p className="empty">No active findings.</p>:findings.map(finding=><div className="finding" key={finding.id}><span className={`severity ${finding.severity}`}>{finding.severity}</span><div><strong>{finding.title}</strong><small>{finding.status} · {finding.category || 'security'} · {finding.evidence?.observed ?? 'evidence available'}</small></div>{finding.status==='active'&&<button onClick={()=>acknowledgeFinding(finding.id)}>Acknowledge</button>}{['active','acknowledged','in_progress'].includes(finding.status)&&<button onClick={()=>remediate(finding.id)}>Create remediation plan</button>}</div>)}
+          {findings.length===0?<p className="empty">No active findings.</p>:findings.map(finding=><div className="finding" key={finding.id}><span className={`severity ${finding.severity}`}>{finding.severity}</span><div><strong>{finding.title}</strong><small>{finding.status} · {finding.category || 'security'} · {finding.evidence?.observed ?? 'evidence available'}</small></div>{finding.status==='active'&&<button onClick={()=>acknowledgeFinding(finding.id)}>Acknowledge</button>}{['active','acknowledged','in_progress'].includes(finding.status)&&finding.evidence?.setting==='PasswordAuthentication'&&finding.evidence?.expected==='no'&&<button onClick={()=>remediate(finding.id)}>Create remediation plan</button>}</div>)}
         </section>
         <section className="panel findings">
           <div className="panel-title"><div><p className="eyebrow">Discovery queue</p><h2>Jobs</h2></div></div>
@@ -269,7 +305,14 @@ function App() {
           </article>
           <article className="panel">
             <div className="panel-title"><div><p className="eyebrow">Expected state</p><h2>Baselines</h2></div></div>
-            {baselines.length===0?<p className="empty">No baselines configured.</p>:baselines.map(baseline=><div className="resource" key={baseline.id}><div><strong>{baseline.name}</strong><small>{baseline.status} · {Object.entries(baseline.state || {}).map(([key,value])=>`${key}=${value}`).join(', ')}</small></div></div>)}
+            <form onSubmit={createBaseline}>
+              <label>Name<input value={baselineName} onChange={event=>setBaselineName(event.target.value)} placeholder="Linux secure SSH" required /></label>
+              <label>Description<input value={baselineDescription} onChange={event=>setBaselineDescription(event.target.value)} placeholder="Required server configuration" /></label>
+              <label>Environment scope<select value={baselineEnvironment} onChange={event=>setBaselineEnvironment(event.target.value)}><option value="">All environments</option>{environments.map(environment=><option key={environment.id} value={environment.id}>{environment.name}</option>)}</select></label>
+              <label>Expected settings (JSON)<textarea value={baselineState} onChange={event=>setBaselineState(event.target.value)} rows={5} required /></label>
+              <button className="primary" type="submit">Create baseline</button>
+            </form>
+            {baselines.length===0?<p className="empty">No baselines configured.</p>:baselines.map(baseline=><div className="resource" key={baseline.id}><div><strong>{baseline.name}</strong><small>{baseline.status} · {baseline.environment_id?environments.find(environment=>environment.id===baseline.environment_id)?.name ?? 'scoped environment':'all environments'} · {Object.entries(baseline.state || {}).map(([key,value])=>`${key}=${value}`).join(', ')}</small></div></div>)}
           </article>
         </section>
       </main>
