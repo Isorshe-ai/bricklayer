@@ -7,3 +7,5 @@ backend/api
 agent/bricklayer-agent
 backend/cmd/api/api
 agent/cmd/bricklayer-agent/bricklayer-agent
+ansible/ssh/*
+!ansible/ssh/.gitkeep

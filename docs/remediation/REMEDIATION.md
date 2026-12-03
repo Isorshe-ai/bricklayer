@@ -41,7 +41,7 @@ Adapters:
 
 The orchestrator owns plan validation, approval, queueing, execution state, audit and verification state transitions.
 
-The current implementation queues a typed task to a recently active enrolled agent. It supports only `ssh.disable_password_authentication`; Ansible execution and the other candidate native actions listed below are not implemented.
+The native adapter queues a typed task to a recently active enrolled agent and supports only `ssh.disable_password_authentication`. The optional Ansible adapter runs administrator-registered remediation and verification playbooks from the control plane.
 
 ## 4. Native action registry
 
@@ -71,17 +71,17 @@ The current SSH action requires a Linux agent running as root. It edits `/etc/ss
 Ansible is optional. Basic Bricklayer functionality must work without Ansible installed.
 
 Required behaviour before Ansible execution is enabled:
-- Detect Ansible runtime.
-- Use administrator-managed playbooks.
-- Resolve playbook from a controlled registry/path.
-- Validate target inventory mapping.
-- Invoke process with structured arguments, not shell string concatenation.
-- Capture bounded stdout/stderr and exit status.
-- Enforce timeout.
-- Run explicit verification.
-- Record runtime and playbook metadata.
+- Detect and validate the `ansible-playbook` runtime when an adapter is registered and again before execution.
+- Restrict registration to owners/administrators and playbooks inside the configured, read-only registry (`BRICKLAYER_ANSIBLE_PLAYBOOK_ROOT`).
+- Require separate remediation and verification playbooks. Plans snapshot both file digests and the runtime path; execution rejects changes made after approval.
+- Resolve the target from the resource's primary IP or hostname and accept only IPv4 addresses or DNS hostnames.
+- Invoke the runtime with structured arguments, host-key checking enabled, a sanitized environment, bounded output capture and a configurable timeout (up to one hour).
+- Run the verifier only after remediation succeeds. The verifier receives `bricklayer_expected_outcome` as an Ansible extra variable and must independently assert the expected state.
+- Record execution and verification status, output size/digest, target, adapter and playbook digests. Raw Ansible output is not persisted.
 
 Do not accept unrestricted user-supplied playbook text through the execution API.
+
+Ansible execution currently runs synchronously in the API request. A process or control-plane interruption can leave an execution marked `running` until its lock expires; operators should inspect such executions before retrying. Verification success is based on the administrator-managed verifier's exit status; the control plane does not independently inspect the target, and `observed_state` is empty for Ansible verification records.
 
 ## 6. Approval policy
 

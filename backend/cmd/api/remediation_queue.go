@@ -20,11 +20,11 @@ func (s *Store) enqueueRemediationTask(ctx context.Context, organisationID, user
 	}
 	defer tx.Rollback(ctx)
 
-	var existingID, existingPlanID, existingStatus, existingOutput, existingKey string
+	var existingID, existingPlanID, existingStatus, existingOutput, existingKey, existingAdapter string
 	err = tx.QueryRow(ctx,
-		`SELECT id::text,plan_id::text,status,idempotency_key,COALESCE(output_summary,'')
+		`SELECT id::text,plan_id::text,status,idempotency_key,COALESCE(output_summary,''),adapter
 		 FROM executions WHERE organisation_id=$1 AND idempotency_key=$2`,
-		organisationID, key).Scan(&existingID, &existingPlanID, &existingStatus, &existingKey, &existingOutput)
+		organisationID, key).Scan(&existingID, &existingPlanID, &existingStatus, &existingKey, &existingOutput, &existingAdapter)
 	if err == nil {
 		if existingPlanID != planID {
 			return Execution{}, errIdempotencyKeyConflict
@@ -33,6 +33,7 @@ func (s *Store) enqueueRemediationTask(ctx context.Context, organisationID, user
 			ID:             existingID,
 			PlanID:         existingPlanID,
 			Status:         existingStatus,
+			Adapter:        existingAdapter,
 			IdempotencyKey: existingKey,
 			Output:         existingOutput,
 		}
@@ -124,12 +125,23 @@ func (s *Store) enqueueRemediationTask(ctx context.Context, organisationID, user
 	if pending > 0 {
 		return Execution{}, errResourceBusy
 	}
+	var activeLocks int
+	err = tx.QueryRow(ctx,
+		`SELECT count(*) FROM remediation_locks WHERE resource_id=$1 AND expires_at>NOW()`,
+		plan.ResourceID).Scan(&activeLocks)
+	if err != nil {
+		return Execution{}, err
+	}
+	if activeLocks > 0 {
+		return Execution{}, errResourceBusy
+	}
 
 	now := time.Now().UTC()
 	execution := Execution{
 		ID:             id("exec"),
 		PlanID:         planID,
 		Status:         "queued",
+		Adapter:        "native",
 		IdempotencyKey: key,
 		StartedAt:      now,
 	}
