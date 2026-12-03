@@ -166,6 +166,17 @@ func main() {
 				log.Printf("observation submission failed: %v", err)
 			}
 		}
+		tasks, err := pollAgentTasks(client, controlPlane, credential)
+		if err != nil {
+			log.Printf("task poll failed: %v", err)
+		} else {
+			for _, task := range tasks {
+				result := runAgentTask(task)
+				if err := submitTaskResult(client, controlPlane, credential, task, result); err != nil {
+					log.Printf("task result submission failed: %v", err)
+				}
+			}
+		}
 		time.Sleep(60 * time.Second)
 	}
 }

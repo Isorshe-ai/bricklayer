@@ -37,8 +37,16 @@ jobs:
 
   compose:
     runs-on: ubuntu-latest
+    env:
+      POSTGRES_PASSWORD: ci-only-postgres-password-12345
+      BRICKLAYER_BOOTSTRAP_EMAIL: admin@bricklayer.local
+      BRICKLAYER_BOOTSTRAP_PASSWORD: ci-only-owner-password-12345
+      BRICKLAYER_APPROVER_EMAIL: approver@bricklayer.local
+      BRICKLAYER_APPROVER_PASSWORD: ci-only-approver-password-12345
+      BRICKLAYER_ALLOWED_ORIGINS: http://localhost:5173
     steps:
       - uses: actions/checkout@v4
       - run: docker compose config
       - run: docker compose up --build -d
       - run: ./scripts/smoke.sh
+      - run: ./tests/integration.sh

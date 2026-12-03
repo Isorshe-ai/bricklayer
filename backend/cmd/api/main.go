@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -122,6 +124,7 @@ type AuthUser struct {
 type Store struct {
 	mu           sync.RWMutex
 	db           *pgxpool.Pool
+	startupErr   error
 	environments map[string]Environment
 	resources    map[string]Resource
 	observations []Observation
@@ -152,7 +155,7 @@ func newStore() *Store {
 			db.Close()
 		} else {
 			s.db = db
-			s.ensureBootstrapUser(context.Background())
+			s.startupErr = s.ensureBootstrapUser(context.Background())
 			ctx := context.Background()
 			rows, err := s.db.Query(ctx, `SELECT id::text,environment_id::text,name,COALESCE(hostname,''),COALESCE(primary_ip,''),status,COALESCE(last_discovery,created_at) FROM resources`)
 			if err == nil {
@@ -267,61 +270,63 @@ func sessionTokenHash(token string) string {
 	return fmt.Sprintf("%x", sum)
 }
 
-func (s *Store) ensureBootstrapUser(ctx context.Context) {
+func (s *Store) ensureBootstrapUser(ctx context.Context) error {
 	email := os.Getenv("BRICKLAYER_BOOTSTRAP_EMAIL")
 	password := os.Getenv("BRICKLAYER_BOOTSTRAP_PASSWORD")
-	if email == "" {
-		email = "admin@bricklayer.local"
+	approverEmail := os.Getenv("BRICKLAYER_APPROVER_EMAIL")
+	approverPassword := os.Getenv("BRICKLAYER_APPROVER_PASSWORD")
+	if email == "" || password == "" || approverEmail == "" || approverPassword == "" {
+		return fmt.Errorf("bootstrap owner and approver email/password environment variables are required")
 	}
-	if password == "" {
-		password = "bricklayer"
+	if email == approverEmail || len(password) < 16 || len(approverPassword) < 16 || password == approverPassword {
+		return fmt.Errorf("bootstrap accounts require distinct emails and distinct passwords of at least 16 characters")
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
-		log.Printf("failed to create bootstrap password hash: %v", err)
-		return
+		return fmt.Errorf("create bootstrap owner password hash: %w", err)
+	}
+	approverHash, err := bcrypt.GenerateFromPassword([]byte(approverPassword), bcrypt.DefaultCost)
+	if err != nil {
+		return fmt.Errorf("create bootstrap approver password hash: %w", err)
 	}
 	var userID string
 	err = s.db.QueryRow(ctx,
 		`INSERT INTO users (email,password_hash,display_name)
 		 VALUES ($1,$2,'Bricklayer Administrator')
-		 ON CONFLICT (email) DO UPDATE SET active=true
+		 ON CONFLICT (email) DO UPDATE SET display_name=EXCLUDED.display_name
 		 RETURNING id::text`,
 		email, string(hash)).Scan(&userID)
 	if err != nil {
-		log.Printf("failed to ensure bootstrap user: %v", err)
-		return
+		return fmt.Errorf("ensure bootstrap owner account: %w", err)
 	}
 	_, err = s.db.Exec(ctx,
 		`INSERT INTO organisation_memberships (organisation_id,user_id,role)
 		 VALUES ('00000000-0000-0000-0000-000000000001',$1,'owner')
-		 ON CONFLICT (organisation_id,user_id) DO UPDATE SET role='owner'`,
+		 ON CONFLICT (organisation_id,user_id) DO NOTHING`,
 		userID)
 	if err != nil {
-		log.Printf("failed to ensure bootstrap membership: %v", err)
+		return fmt.Errorf("ensure bootstrap owner membership: %w", err)
 	}
 
-	approverPassword := os.Getenv("BRICKLAYER_APPROVER_PASSWORD")
-	if approverPassword == "" {
-		approverPassword = "approver"
+	var approverID string
+	err = s.db.QueryRow(ctx,
+		`INSERT INTO users (email,password_hash,display_name)
+		 VALUES ($1,$2,'Bricklayer Approver')
+		 ON CONFLICT (email) DO UPDATE SET display_name=EXCLUDED.display_name
+		 RETURNING id::text`,
+		approverEmail, string(approverHash)).Scan(&approverID)
+	if err != nil {
+		return fmt.Errorf("ensure bootstrap approver account: %w", err)
 	}
-	approverHash, err := bcrypt.GenerateFromPassword([]byte(approverPassword), bcrypt.DefaultCost)
-	if err == nil {
-		var approverID string
-		err = s.db.QueryRow(ctx,
-			`INSERT INTO users (email,password_hash,display_name)
-			 VALUES ('approver@bricklayer.local',$1,'Bricklayer Approver')
-			 ON CONFLICT (email) DO UPDATE SET active=true
-			 RETURNING id::text`,
-			string(approverHash)).Scan(&approverID)
-		if err == nil {
-			_, _ = s.db.Exec(ctx,
-				`INSERT INTO organisation_memberships (organisation_id,user_id,role)
-				 VALUES ('00000000-0000-0000-0000-000000000001',$1,'approver')
-				 ON CONFLICT (organisation_id,user_id) DO UPDATE SET role='approver'`,
-				approverID)
-		}
+	_, err = s.db.Exec(ctx,
+		`INSERT INTO organisation_memberships (organisation_id,user_id,role)
+		 VALUES ('00000000-0000-0000-0000-000000000001',$1,'approver')
+		 ON CONFLICT (organisation_id,user_id) DO NOTHING`,
+		approverID)
+	if err != nil {
+		return fmt.Errorf("ensure bootstrap approver membership: %w", err)
 	}
+	return nil
 }
 
 func (s *Store) authenticate(r *http.Request) (AuthUser, bool) {
@@ -425,6 +430,16 @@ func (s *Store) authenticateAgent(r *http.Request) (organisationID, environmentI
 
 func main() {
 	s := newStore()
+	if s.db == nil {
+		log.Fatal("DATABASE_URL must point to a healthy PostgreSQL database")
+	}
+	if s.startupErr != nil {
+		log.Fatalf("bootstrap account initialization failed: %v", s.startupErr)
+	}
+	allowedOrigins, err := configuredAllowedOrigins(os.Getenv("BRICKLAYER_ALLOWED_ORIGINS"))
+	if err != nil {
+		log.Fatal(err)
+	}
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/api/v1/health/live", func(w http.ResponseWriter, r *http.Request) {
@@ -659,9 +674,9 @@ func main() {
 		}
 		var tokenID, organisationID, environmentID string
 		err := s.db.QueryRow(r.Context(),
-			`SELECT id::text,organisation_id::text,environment_id::text
-			 FROM agent_enrollment_tokens
-			 WHERE token_hash=$1 AND consumed_at IS NULL AND expires_at>NOW()`,
+			`UPDATE agent_enrollment_tokens SET consumed_at=NOW()
+			 WHERE token_hash=$1 AND consumed_at IS NULL AND expires_at>NOW()
+			 RETURNING id::text,organisation_id::text,environment_id::text`,
 			sessionTokenHash(payload.EnrollmentToken)).Scan(&tokenID, &organisationID, &environmentID)
 		if err != nil {
 			writeError(w, r, http.StatusUnauthorized, "INVALID_ENROLLMENT_TOKEN", "Enrollment token is invalid or expired.", nil)
@@ -705,13 +720,6 @@ func main() {
 			agentID, organisationID, environmentID, resourceID, payload.ResourceIdentity.Hostname, sessionTokenHash(credential), version)
 		if err != nil {
 			writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to create agent identity.", nil)
-			return
-		}
-		_, err = s.db.Exec(r.Context(),
-			`UPDATE agent_enrollment_tokens SET consumed_at=NOW() WHERE id=$1`,
-			tokenID)
-		if err != nil {
-			writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to consume enrollment token.", nil)
 			return
 		}
 		s.auditEvent("agent", "agent.enrolled", "agent", agentID, requestID(r), map[string]string{"resource_id": resourceID})
@@ -813,12 +821,74 @@ func main() {
 			writeError(w, r, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Method not allowed.", nil)
 			return
 		}
-		if _, _, agentID, _, ok := s.authenticateAgent(r); ok {
+		organisationID, _, agentID, resourceID, ok := s.authenticateAgent(r)
+		if ok {
 			_, _ = s.db.Exec(r.Context(), `UPDATE agents SET last_seen_at=NOW(),status='online' WHERE id=$1`, agentID)
-			writeJSON(w, r, http.StatusOK, []interface{}{})
+			task, err := s.claimAgentTask(r.Context(), organisationID, agentID, resourceID)
+			if err != nil {
+				writeError(w, r, http.StatusInternalServerError, "TASK_QUEUE_ERROR", "Unable to claim an agent task.", nil)
+				return
+			}
+			tasks := make([]AgentTask, 0, 1)
+			if task != nil {
+				tasks = append(tasks, *task)
+			}
+			writeJSON(w, r, http.StatusOK, tasks)
 			return
 		}
 		writeError(w, r, http.StatusUnauthorized, "INVALID_AGENT_CREDENTIAL", "Agent credential is invalid or revoked.", nil)
+	})
+
+	mux.HandleFunc("/api/v1/agents/tasks/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, r, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Method not allowed.", nil)
+			return
+		}
+		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+		if len(parts) != 6 || parts[3] != "tasks" || parts[5] != "result" {
+			writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "Agent task result endpoint not found.", nil)
+			return
+		}
+		organisationID, _, agentID, resourceID, ok := s.authenticateAgent(r)
+		if !ok {
+			writeError(w, r, http.StatusUnauthorized, "INVALID_AGENT_CREDENTIAL", "Agent credential is invalid or revoked.", nil)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
+		var result AgentTaskResult
+		if !decode(w, r, &result) {
+			return
+		}
+		if result.Status != "succeeded" && result.Status != "failed" {
+			writeError(w, r, http.StatusBadRequest, "INVALID_TASK_RESULT", "Task result status must be succeeded or failed.", nil)
+			return
+		}
+		if len(result.Output) > 8192 || len(result.ObservedState) > 10 {
+			writeError(w, r, http.StatusRequestEntityTooLarge, "TASK_RESULT_TOO_LARGE", "Task result exceeds the allowed size.", nil)
+			return
+		}
+		execution, err := s.completeAgentTask(r.Context(), organisationID, agentID, resourceID, parts[4], result)
+		if errors.Is(err, errTaskExpired) {
+			writeError(w, r, http.StatusConflict, "TASK_EXPIRED", "The agent task expired before its result was accepted.", nil)
+			return
+		}
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeError(w, r, http.StatusNotFound, "TASK_NOT_FOUND", "Agent task not found.", nil)
+			return
+		}
+		if errors.Is(err, errTaskNotLeased) {
+			writeError(w, r, http.StatusConflict, "TASK_NOT_LEASED", "The agent must claim the task before submitting a result.", nil)
+			return
+		}
+		if errors.Is(err, errUnsupportedTaskAction) {
+			writeError(w, r, http.StatusBadRequest, "UNSUPPORTED_TASK", "The agent task action is not supported.", nil)
+			return
+		}
+		if err != nil {
+			writeError(w, r, http.StatusInternalServerError, "TASK_RESULT_ERROR", "Unable to record the agent task result.", nil)
+			return
+		}
+		writeJSON(w, r, http.StatusOK, execution)
 	})
 
 	mux.HandleFunc("/api/v1/agents", func(w http.ResponseWriter, r *http.Request) {
@@ -1783,9 +1853,9 @@ func main() {
 				parameters, _ := json.Marshal(p.Parameters)
 				expected, _ := json.Marshal(p.ExpectedOutcome)
 				_, err := s.db.Exec(r.Context(),
-					`INSERT INTO remediation_plans (id,organisation_id,finding_id,resource_id,adapter,action_type,plan_version,parameters,expected_outcome,status,expires_at,plan_hash)
-					 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'awaiting_approval',$10,$11)`,
-					p.ID, user.OrganisationID, p.FindingID, p.ResourceID, p.Adapter, p.ActionType, p.Version, parameters, expected, p.ExpiresAt, pHash)
+					`INSERT INTO remediation_plans (id,organisation_id,finding_id,resource_id,adapter,action_type,plan_version,parameters,expected_outcome,status,expires_at,plan_hash,creator_id)
+					 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'awaiting_approval',$10,$11,$12)`,
+					p.ID, user.OrganisationID, p.FindingID, p.ResourceID, p.Adapter, p.ActionType, p.Version, parameters, expected, p.ExpiresAt, pHash, user.ID)
 				if err != nil {
 					writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to persist remediation plan.", nil)
 					return
@@ -1864,27 +1934,26 @@ func main() {
 		if !authenticated {
 			return
 		}
-		s.mu.Lock()
-		p, ok := s.plans[pid]
-		s.mu.Unlock()
-		if !ok {
-			var planHash string
-			var parametersJSON, expectedJSON []byte
-			err := s.db.QueryRow(r.Context(),
-				`SELECT finding_id::text,resource_id::text,adapter,action_type,plan_version,parameters,expected_outcome,status,COALESCE(plan_hash,''),expires_at
-				 FROM remediation_plans WHERE id=$1 AND organisation_id=$2`,
-				pid, user.OrganisationID).Scan(&p.FindingID, &p.ResourceID, &p.Adapter, &p.ActionType, &p.Version, &parametersJSON, &expectedJSON, &p.Status, &planHash, &p.ExpiresAt)
-			if err != nil {
-				writeError(w, r, 404, "RESOURCE_NOT_FOUND", "Plan not found", nil)
-				return
-			}
-			p.ID = pid
-			_ = json.Unmarshal(parametersJSON, &p.Parameters)
-			_ = json.Unmarshal(expectedJSON, &p.ExpectedOutcome)
-			s.mu.Lock()
-			s.plans[pid] = p
-			s.mu.Unlock()
+		var p Plan
+		var parametersJSON, expectedJSON []byte
+		err := s.db.QueryRow(r.Context(),
+			`SELECT p.finding_id::text,p.resource_id::text,p.adapter,p.action_type,p.plan_version,
+			        p.parameters,p.expected_outcome,p.status,p.expires_at,COALESCE(u.email,'')
+			 FROM remediation_plans p
+			 LEFT JOIN users u ON u.id=p.creator_id
+			 WHERE p.id=$1 AND p.organisation_id=$2`,
+			pid, user.OrganisationID).Scan(&p.FindingID, &p.ResourceID, &p.Adapter, &p.ActionType,
+			&p.Version, &parametersJSON, &expectedJSON, &p.Status, &p.ExpiresAt, &p.Creator)
+		if err != nil {
+			writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "Plan not found.", nil)
+			return
 		}
+		p.ID = pid
+		_ = json.Unmarshal(parametersJSON, &p.Parameters)
+		_ = json.Unmarshal(expectedJSON, &p.ExpectedOutcome)
+		s.mu.Lock()
+		s.plans[pid] = p
+		s.mu.Unlock()
 		if action == "approve" {
 			var v struct {
 				PlanVersion int    `json:"plan_version"`
@@ -1954,148 +2023,56 @@ func main() {
 			return
 		}
 		if action == "execute" {
+			if r.Method != http.MethodPost {
+				writeError(w, r, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Method not allowed.", nil)
+				return
+			}
 			if p.Status == "rejected" {
 				writeError(w, r, http.StatusConflict, "PLAN_REJECTED", "A rejected plan cannot execute.", nil)
 				return
 			}
-			if p.Approval == nil || p.Approval.Decision != "approved" || time.Now().UTC().After(p.ExpiresAt) {
-				var approverID, decision, comment string
-				var planVersion int
-				var decidedAt time.Time
-				err := s.db.QueryRow(r.Context(),
-					`SELECT u.email,decision,COALESCE(comment,''),plan_version,decided_at
-					 FROM approvals a LEFT JOIN users u ON u.id=a.approver_id
-					 WHERE plan_id=$1 ORDER BY decided_at DESC LIMIT 1`,
-					pid).Scan(&approverID, &decision, &comment, &planVersion, &decidedAt)
-				if err == nil && decision == "approved" && planVersion == p.Version {
-					p.Approval = &Approval{Approver: approverID, Decision: decision, Comment: comment, PlanVersion: planVersion, DecidedAt: decidedAt}
-					p.Status = "approved"
-				} else {
-					writeError(w, r, http.StatusConflict, "APPROVAL_REQUIRED", "A valid approval is required.", nil)
-					return
-				}
+			if !p.ExpiresAt.After(time.Now().UTC()) {
+				writeError(w, r, http.StatusConflict, "APPROVAL_EXPIRED", "The plan has expired.", nil)
+				return
 			}
-			if time.Now().UTC().After(p.ExpiresAt) {
-				writeError(w, r, http.StatusConflict, "APPROVAL_EXPIRED", "The approval has expired.", nil)
+			var approvalDecision, approverID, creatorID string
+			var approvalVersion int
+			err := s.db.QueryRow(r.Context(),
+				`SELECT a.decision,a.plan_version,COALESCE(a.approver_id::text,''),COALESCE(p.creator_id::text,'')
+				 FROM approvals a
+				 JOIN remediation_plans p ON p.id=a.plan_id
+				 WHERE a.plan_id=$1 AND p.organisation_id=$2
+				 ORDER BY a.decided_at DESC LIMIT 1`,
+				pid, user.OrganisationID).Scan(&approvalDecision, &approvalVersion, &approverID, &creatorID)
+			if err != nil || approvalDecision != "approved" || approvalVersion != p.Version ||
+				approverID == "" || creatorID == "" || approverID == creatorID {
+				writeError(w, r, http.StatusConflict, "APPROVAL_REQUIRED", "A valid, separate approval is required.", nil)
 				return
 			}
 			key := r.Header.Get("Idempotency-Key")
 			if key == "" {
-				writeError(w, r, 400, "INVALID_REQUEST", "Idempotency-Key header is required", nil)
+				writeError(w, r, http.StatusBadRequest, "INVALID_REQUEST", "Idempotency-Key header is required.", nil)
 				return
 			}
-			var existingID, existingStatus, existingOutput string
-			err := s.db.QueryRow(r.Context(),
-				`SELECT id::text,status,COALESCE(output_summary,'') FROM executions
-				 WHERE organisation_id=$1 AND idempotency_key=$2`,
-				user.OrganisationID, key).Scan(&existingID, &existingStatus, &existingOutput)
-			if err == nil {
-				writeJSON(w, r, http.StatusOK, Execution{ID: existingID, PlanID: pid, Status: existingStatus, IdempotencyKey: key, Output: existingOutput})
-				return
+			execution, err := s.enqueueRemediationTask(r.Context(), user.OrganisationID, user.ID, pid, key, requestID(r))
+			switch {
+			case errors.Is(err, errApprovalRequired):
+				writeError(w, r, http.StatusConflict, "APPROVAL_REQUIRED", "A current separate approval is required.", nil)
+			case errors.Is(err, errIdempotencyKeyConflict):
+				writeError(w, r, http.StatusConflict, "IDEMPOTENCY_KEY_CONFLICT", "The idempotency key was already used for a different plan.", nil)
+			case errors.Is(err, errResourceBusy):
+				writeError(w, r, http.StatusConflict, "RESOURCE_BUSY", "Another remediation task is already pending for this resource.", nil)
+			case errors.Is(err, errAgentUnavailable):
+				writeError(w, r, http.StatusConflict, "AGENT_UNAVAILABLE", "A recently active agent is required to execute this plan.", nil)
+			case errors.Is(err, errAdapterUnavailable):
+				writeError(w, r, http.StatusNotImplemented, "ADAPTER_UNAVAILABLE", "The selected remediation adapter is not implemented.", nil)
+			case errors.Is(err, pgx.ErrNoRows):
+				writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "Plan or target resource not found.", nil)
+			case err != nil:
+				writeError(w, r, http.StatusInternalServerError, "EXECUTION_QUEUE_ERROR", "Unable to queue the approved remediation.", nil)
+			default:
+				writeJSON(w, r, http.StatusAccepted, execution)
 			}
-			s.mu.Lock()
-			for _, ex := range s.executions {
-				if ex.IdempotencyKey == key {
-					s.mu.Unlock()
-					writeJSON(w, r, 200, ex)
-					return
-				}
-			}
-			now := time.Now().UTC()
-			ex := Execution{ID: id("exec"), PlanID: pid, Status: "running", IdempotencyKey: key, StartedAt: now}
-			ex.CompletedAt = nil
-			s.executions[ex.ID] = ex
-			s.mu.Unlock()
-
-			if s.db != nil {
-				_, _ = s.db.Exec(r.Context(),
-					`INSERT INTO executions (id,organisation_id,plan_id,status,idempotency_key,started_at,adapter,actor_id,correlation_id)
-					 VALUES ($1,$2,$3,'running',$4,$5,$6,$7,$8)
-					 ON CONFLICT (organisation_id,idempotency_key) DO NOTHING`,
-					ex.ID, user.OrganisationID, pid, key, ex.StartedAt, p.Adapter, user.ID, requestID(r))
-			}
-
-			if p.Adapter == "native" {
-				observationValue, _ := json.Marshal("no")
-				_, _ = s.db.Exec(r.Context(),
-					`INSERT INTO observations (organisation_id,resource_id,observation_type,observation_key,value,source,observed_at)
-					 VALUES ($1,$2,'security','PasswordAuthentication',$3,'native',NOW())`,
-					user.OrganisationID, p.ResourceID, observationValue)
-			} else {
-				ex.Status = "failed"
-				ex.Output = "Ansible runtime adapter is not installed for this plan."
-				ex.CompletedAt = &now
-				s.mu.Lock()
-				s.executions[ex.ID] = ex
-				s.mu.Unlock()
-				_, _ = s.db.Exec(r.Context(),
-					`UPDATE executions SET status='failed',completed_at=$1,error_summary=$2,partial_change=false,recovery_recommended=true WHERE id=$3`,
-					now, ex.Output, ex.ID)
-				s.auditEvent(user.Email, "remediation.execution_failed", "execution", ex.ID, requestID(r), map[string]string{"error": ex.Output})
-				writeJSON(w, r, http.StatusAccepted, ex)
-				return
-			}
-
-			var observedJSON []byte
-			verifyErr := s.db.QueryRow(r.Context(),
-				`SELECT value FROM observations
-				 WHERE organisation_id=$1 AND resource_id=$2 AND observation_key='PasswordAuthentication'
-				 ORDER BY observed_at DESC, ingested_at DESC LIMIT 1`,
-				user.OrganisationID, p.ResourceID).Scan(&observedJSON)
-			verificationStatus := "failed"
-			observedState := map[string]interface{}{"PasswordAuthentication": "unknown"}
-			if verifyErr == nil {
-				var observed interface{}
-				_ = json.Unmarshal(observedJSON, &observed)
-				observedState["PasswordAuthentication"] = fmtString(observed)
-				if fmtString(observed) == "no" {
-					verificationStatus = "passed"
-				}
-			}
-			expectedState := map[string]interface{}{"PasswordAuthentication": "no"}
-			completed := time.Now().UTC()
-			ex.Status = "verified"
-			ex.Output = "Native allowlisted action executed; post-execution observation verification passed"
-			if verificationStatus != "passed" {
-				ex.Status = "verification_failed"
-				ex.Output = "Execution completed but the expected state could not be verified"
-			}
-			ex.CompletedAt = &now
-			s.mu.Lock()
-			s.executions[ex.ID] = ex
-			p.Status = "verified"
-			if ex.Status == "verification_failed" {
-				p.Status = "verification_failed"
-			}
-			s.plans[pid] = p
-			if f, ok := s.findings[p.FindingID]; ok {
-				if ex.Status == "verified" {
-					f.Status = "resolved"
-					f.LastDetected = now
-				}
-				s.findings[p.FindingID] = f
-			}
-			s.mu.Unlock()
-			if s.db != nil {
-				executionStatus := ex.Status
-				_, _ = s.db.Exec(r.Context(),
-					`UPDATE executions SET status=$1,completed_at=$2,output_summary=$3,correlation_id=$4 WHERE id=$5`,
-					executionStatus, completed, ex.Output, requestID(r), ex.ID)
-				observedJSON, _ = json.Marshal(observedState)
-				expectedJSON, _ := json.Marshal(expectedState)
-				evidenceJSON, _ := json.Marshal(map[string]string{"adapter": p.Adapter, "action": p.ActionType})
-				verificationID := id("verify")
-				_, _ = s.db.Exec(r.Context(),
-					`INSERT INTO verifications (id,execution_id,organisation_id,status,observed_state,expected_state,evidence,verified_at)
-					 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-					verificationID, ex.ID, user.OrganisationID, verificationStatus, observedJSON, expectedJSON, evidenceJSON, completed)
-				_, _ = s.db.Exec(r.Context(), `UPDATE remediation_plans SET status=$1,updated_at=$2 WHERE id=$3`, p.Status, completed, pid)
-				if ex.Status == "verified" {
-					_, _ = s.db.Exec(r.Context(), `UPDATE findings SET status='resolved',resolution_time=$1 WHERE id=$2`, completed, p.FindingID)
-				}
-			}
-			s.auditEvent(user.Email, "remediation."+ex.Status, "execution", ex.ID, requestID(r), map[string]string{"status": ex.Status, "verification": verificationStatus})
-			writeJSON(w, r, 202, ex)
 			return
 		}
 		writeError(w, r, 404, "RESOURCE_NOT_FOUND", "Plan action not found", nil)
@@ -2163,14 +2140,9 @@ func main() {
 	})
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if origin := r.Header.Get("Origin"); origin != "" {
-			w.Header().Set("Access-Control-Allow-Origin", origin)
-		} else {
-			w.Header().Set("Access-Control-Allow-Origin", "*")
+		if !applyCORSHeaders(w, r, allowedOrigins) {
+			return
 		}
-		w.Header().Set("Access-Control-Allow-Credentials", "true")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type,Idempotency-Key,X-Request-ID")
-		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PATCH,OPTIONS")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(204)
 			return
@@ -2181,7 +2153,8 @@ func main() {
 			r.URL.Path != "/api/v1/agents/enroll" &&
 			r.URL.Path != "/api/v1/agents/heartbeat" &&
 			r.URL.Path != "/api/v1/agents/observations" &&
-			r.URL.Path != "/api/v1/agents/tasks" {
+			r.URL.Path != "/api/v1/agents/tasks" &&
+			!strings.HasPrefix(r.URL.Path, "/api/v1/agents/tasks/") {
 			if _, ok := s.requireAuth(w, r); !ok {
 				return
 			}
