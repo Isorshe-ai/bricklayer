@@ -5,6 +5,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 func TestFmtString(t *testing.T) {
@@ -33,6 +35,26 @@ func TestSessionTokenHashIsStable(t *testing.T) {
 	}
 	if sessionTokenHash(token) == token {
 		t.Fatal("session token must be hashed")
+	}
+}
+
+func TestBootstrapPasswordValidationSupportsExistingLegacyAccounts(t *testing.T) {
+	legacyPassword := "legacy-pass"
+	hash, err := bcrypt.GenerateFromPassword([]byte(legacyPassword), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateBootstrapPassword(legacyPassword, string(hash), true); err != nil {
+		t.Fatalf("matching legacy password should remain usable: %v", err)
+	}
+	if err := validateBootstrapPassword("different-password", string(hash), true); err == nil {
+		t.Fatal("mismatched existing-account password should be rejected")
+	}
+	if err := validateBootstrapPassword("short-password", "", false); err == nil {
+		t.Fatal("new bootstrap accounts must reject short passwords")
+	}
+	if err := validateBootstrapPassword("a-new-bootstrap-password", "", false); err != nil {
+		t.Fatalf("strong new bootstrap password should be accepted: %v", err)
 	}
 }
 

@@ -25,6 +25,7 @@ type Baseline = { id:string; name:string; description:string; resource_type:stri
 type Evaluation = { results:Array<{kind:string;status:string}> }
 type RemediationPlan = { id:string; finding_id:string; resource_id:string; creator:string; adapter:string; action_type:string; status:string; plan_version:number; expires_at:string }
 type Execution = { id:string; plan_id:string; status:string; adapter:string; output:string }
+type AuditEvent = { id:string; actor:string; action:string; target_type:string; target_id:string; correlation_id:string; metadata:unknown; created_at:string }
 
 const API = import.meta.env.VITE_API_URL || '/api/v1'
 
@@ -98,6 +99,8 @@ function App() {
   const [baselines,setBaselines] = useState<Baseline[]>([])
   const [plans,setPlans] = useState<RemediationPlan[]>([])
   const [executions,setExecutions] = useState<Execution[]>([])
+  const [auditEvents,setAuditEvents] = useState<AuditEvent[]>([])
+  const [auditSearch,setAuditSearch] = useState('')
   const [executionKeys,setExecutionKeys] = useState<Record<string,string>>({})
 
   const loadResources = async (page=resourcePage) => {
@@ -129,7 +132,7 @@ function App() {
   }
 
   const refresh = async () => {
-    const [nextSummary,nextFindings,nextAgents,nextJobs,nextPolicies,nextBaselines,nextPlans,nextExecutions,nextEnvironments] = await Promise.all([
+    const [nextSummary,nextFindings,nextAgents,nextJobs,nextPolicies,nextBaselines,nextPlans,nextExecutions,nextEnvironments,nextAuditEvents] = await Promise.all([
       api<Summary>('/dashboard/summary'),
       api<Finding[]>('/findings'),
       api<Agent[]>('/agents'),
@@ -139,8 +142,10 @@ function App() {
       api<RemediationPlan[]>('/remediation-plans'),
       api<Execution[]>('/executions'),
       api<Environment[]>('/environments'),
+      api<AuditEvent[]>('/audit-events'),
     ])
     setSummary(nextSummary); setFindings(nextFindings); setAgents(nextAgents); setJobs(nextJobs); setPolicies(nextPolicies); setBaselines(nextBaselines); setPlans(nextPlans); setExecutions(nextExecutions)
+    setAuditEvents(nextAuditEvents)
     setEnvironments(nextEnvironments)
     setSelectedEnvironment(current=>nextEnvironments.some(environment=>environment.id===current)?current:(nextEnvironments[0]?.id ?? ''))
     await loadResources(resourcePage)
@@ -277,6 +282,10 @@ function App() {
     {title:'Resources by operating system',items:summary.resources_by_os},
     {title:'Resources by discovery method',items:summary.resources_by_discovery_method},
   ]
+  const auditQuery=auditSearch.trim().toLowerCase()
+  const visibleAuditEvents=auditEvents.filter(event=>!auditQuery||
+    [event.actor,event.action,event.target_type,event.target_id,event.correlation_id,formatObservation(event.metadata)]
+      .some(value=>value.toLowerCase().includes(auditQuery)))
 
   if (!authChecked) {
     return <div className="login-screen"><div className="login-card"><p className="eyebrow">Bricklayer</p><h1>Checking session</h1></div></div>
@@ -305,7 +314,7 @@ function App() {
     <div className="app-shell">
       <aside>
         <div className="brand"><span>B</span><strong>Bricklayer</strong></div>
-        <nav><button onClick={()=>navigateTo('overview')}>Overview</button><button onClick={()=>navigateTo('infrastructure')}>Infrastructure</button><button onClick={()=>navigateTo('findings')}>Findings</button><button onClick={()=>navigateTo('remediation')}>Remediation</button></nav>
+        <nav><button onClick={()=>navigateTo('overview')}>Overview</button><button onClick={()=>navigateTo('infrastructure')}>Infrastructure</button><button onClick={()=>navigateTo('findings')}>Findings</button><button onClick={()=>navigateTo('remediation')}>Remediation</button><button onClick={()=>navigateTo('audit')}>Audit history</button></nav>
       </aside>
       <main id="overview">
         <header><div><p className="eyebrow">Operations intelligence</p><h1>Infrastructure posture</h1></div><div className="header-actions"><span className="live-dot">Control plane live</span><button className="profile" onClick={()=>refresh().catch(error=>setMessage(error instanceof Error?error.message:'Unable to refresh data'))}>Refresh data</button><button className="profile" onClick={logout}>{authUser.display_name || authUser.email} · Sign out</button></div></header>
@@ -432,6 +441,21 @@ function App() {
             </form>
             {baselines.length===0?<p className="empty">No baselines configured.</p>:baselines.map(baseline=><div className="resource" key={baseline.id}><div><strong>{baseline.name}</strong><small>{baseline.status} · {baseline.environment_id?environments.find(environment=>environment.id===baseline.environment_id)?.name ?? 'scoped environment':'all environments'} · {Object.entries(baseline.state || {}).map(([key,value])=>`${key}=${value}`).join(', ')}</small></div></div>)}
           </article>
+        </section>
+        <section className="panel audit-panel" id="audit">
+          <div className="panel-title"><div><p className="eyebrow">Operational history</p><h2>Audit events</h2><small>Recent activity for this organisation, including discovery, findings and remediation decisions.</small></div></div>
+          <div className="audit-filters">
+            <label htmlFor="audit-search">Search events<input id="audit-search" value={auditSearch} onChange={event=>setAuditSearch(event.target.value)} placeholder="Actor, action, target, or metadata" /></label>
+            <small>Showing {visibleAuditEvents.length} of {auditEvents.length} recent events</small>
+          </div>
+          {visibleAuditEvents.length===0?<p className="empty">{auditEvents.length===0?'No audit events have been recorded yet.':'No events match this search.'}</p>:<div className="audit-events">
+            {visibleAuditEvents.map(event=><article className="audit-event" key={event.id}>
+              <div className="audit-event-heading"><strong>{event.action}</strong><time dateTime={event.created_at}>{new Date(event.created_at).toLocaleString()}</time></div>
+              <small>{event.actor || 'System'} · {event.target_type}{event.target_id?` · ${event.target_id}`:''}</small>
+              {event.correlation_id&&<small>Request {event.correlation_id}</small>}
+              {event.metadata!==null&&event.metadata!==undefined&&<details><summary>Event details</summary><pre>{formatObservation(event.metadata)}</pre></details>}
+            </article>)}
+          </div>}
         </section>
       </main>
     </div>
