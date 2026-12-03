@@ -66,7 +66,7 @@ Pagination: `?page=1&page_size=25`. Enforce a maximum page size.
 | PATCH | `/environments/{id}` | Update environment |
 | GET | `/resources` | List resources |
 | GET | `/resources/{id}` | Resource detail |
-| POST | `/resources/ssh` | Register SSH resource |
+| POST | `/discovery/ssh` | Connect to a host and run fixed, read-only SSH discovery |
 | POST | `/resources/{id}/discover` | Trigger discovery |
 | GET | `/resources/{id}/observations` | Resource observations |
 | GET | `/resources/{id}/relationships` | Resource relationships |
@@ -141,7 +141,7 @@ Execution requires an `Idempotency-Key` header.
 }
 ```
 
-### Register SSH server
+### Discover SSH server
 
 ```json
 {
@@ -151,11 +151,12 @@ Execution requires an `Idempotency-Key` header.
   "address": "10.0.0.10",
   "port": 22,
   "username": "bricklayer-discovery",
-  "credential_reference": "credential-uuid"
+  "password": "one-time-secret",
+  "known_host_key": "ssh-ed25519 AAAA..."
 }
 ```
 
-The API accepts a credential reference, not plaintext private key material in the resource payload.
+Provide exactly one of `password` or `private_key`; encrypted private keys may also include `passphrase`. Bricklayer uses the credential only for this request and never stores it in the target or job record. The supplied OpenSSH public key is pinned for the connection. The request returns a completed discovery job and normalized resource observations, or a failed job identifier with an actionable error. Use HTTPS outside local development.
 
 ### Agent observations
 

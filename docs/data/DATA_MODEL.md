@@ -87,6 +87,9 @@ An observation should record:
 - observed timestamp
 - ingestion timestamp
 
+### SSH target and credentials
+SSH targets may persist host metadata and the verified public host key. Passwords, private keys, and passphrases are submitted for one discovery request only and must not be stored in target, job, observation, or audit data. The nullable credential reference remains available for future secret-provider integrations.
+
 ### Finding
 A finding should record:
 - organisation and resource

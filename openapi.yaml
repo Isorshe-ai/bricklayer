@@ -56,8 +56,32 @@ paths:
         "200": {description: Policies}
   /discovery/ssh:
     post:
+      requestBody:
+        required: true
+        description: Credentials are used for this request only and are never persisted. Use HTTPS outside local development.
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, environment_id, hostname, username, known_host_key]
+              oneOf:
+                - required: [password]
+                - required: [private_key]
+              properties:
+                name: {type: string}
+                environment_id: {type: string, format: uuid}
+                hostname: {type: string}
+                address: {type: string}
+                port: {type: integer, minimum: 1, maximum: 65535, default: 22}
+                username: {type: string}
+                password: {type: string, writeOnly: true}
+                private_key: {type: string, writeOnly: true}
+                passphrase: {type: string, writeOnly: true}
+                known_host_key: {type: string}
       responses:
-        "202": {description: SSH discovery job queued}
+        "200": {description: SSH discovery completed and observations were stored}
+        "400": {description: Invalid discovery request}
+        "502": {description: SSH connection or discovery failed; failed job details returned}
   /discovery/jobs:
     get:
       responses:
@@ -81,12 +105,6 @@ paths:
     post:
       responses:
         "201": {description: Environment created}
-  /resources/ssh:
-    post:
-      requestBody:
-        required: true
-      responses:
-        "201": {description: SSH resource registered}
   /resources:
     get:
       responses:

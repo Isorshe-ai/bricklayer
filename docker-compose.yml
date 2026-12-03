@@ -4,7 +4,7 @@ services:
     environment:
       POSTGRES_DB: bricklayer
       POSTGRES_USER: bricklayer
-      POSTGRES_PASSWORD: bricklayer
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set_POSTGRES_PASSWORD_in_.env}"
     volumes:
       - postgres-data:/var/lib/postgresql/data
       - ./migrations:/docker-entrypoint-initdb.d:ro
@@ -21,13 +21,15 @@ services:
       context: ./backend
     environment:
       PORT: 8080
-      DATABASE_URL: postgres://bricklayer:bricklayer@postgres:5432/bricklayer
-      BRICKLAYER_BOOTSTRAP_EMAIL: ${BRICKLAYER_BOOTSTRAP_EMAIL:-admin@bricklayer.local}
-      BRICKLAYER_BOOTSTRAP_PASSWORD: ${BRICKLAYER_BOOTSTRAP_PASSWORD:-bricklayer}
+      DATABASE_URL: "postgres://bricklayer:${POSTGRES_PASSWORD:?Set_POSTGRES_PASSWORD_in_.env}@postgres:5432/bricklayer"
+      BRICKLAYER_BOOTSTRAP_EMAIL: "${BRICKLAYER_BOOTSTRAP_EMAIL:?Set_BRICKLAYER_BOOTSTRAP_EMAIL_in_.env}"
+      BRICKLAYER_BOOTSTRAP_PASSWORD: "${BRICKLAYER_BOOTSTRAP_PASSWORD:?Set_BRICKLAYER_BOOTSTRAP_PASSWORD_in_.env}"
+      BRICKLAYER_APPROVER_EMAIL: "${BRICKLAYER_APPROVER_EMAIL:?Set_BRICKLAYER_APPROVER_EMAIL_in_.env}"
       BRICKLAYER_COOKIE_SECURE: ${BRICKLAYER_COOKIE_SECURE:-false}
-      BRICKLAYER_APPROVER_PASSWORD: ${BRICKLAYER_APPROVER_PASSWORD:-approver}
+      BRICKLAYER_APPROVER_PASSWORD: "${BRICKLAYER_APPROVER_PASSWORD:?Set_BRICKLAYER_APPROVER_PASSWORD_in_.env}"
+      BRICKLAYER_ALLOWED_ORIGINS: "${BRICKLAYER_ALLOWED_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}"
     ports:
-      - "8080:8080"
+      - "127.0.0.1:${BRICKLAYER_API_PORT:-8080}:8080"
     depends_on:
       postgres:
         condition: service_healthy
@@ -43,7 +45,7 @@ services:
     build:
       context: ./web
     ports:
-      - "5173:80"
+      - "127.0.0.1:${BRICKLAYER_WEB_PORT:-5173}:80"
     depends_on:
       - api
     healthcheck:

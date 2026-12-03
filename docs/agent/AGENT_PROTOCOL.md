@@ -15,7 +15,7 @@ The agent is optional for discovery because SSH-based discovery is also supporte
 - Collect selected configuration observations.
 - Send observations to the control plane.
 - Send periodic heartbeat.
-- Poll for authorised tasks.
+- Poll for authorised tasks every 60 seconds.
 - Submit task results.
 
 The agent must not become a general-purpose remote shell.
@@ -90,10 +90,7 @@ The control plane must validate schema and payload size.
 
 Tasks must be typed and allowlisted.
 
-Example task types:
-- `collect_inventory`
-- `collect_ssh_config`
-- `execute_approved_action`
+The current implementation supports only the `execute_approved_action` task type, with the allowlisted `ssh.disable_password_authentication` action. Other task types are rejected.
 
 A task envelope should include:
 - task ID
@@ -107,6 +104,8 @@ A task envelope should include:
 
 Do not accept arbitrary shell strings as task definitions.
 
+Tasks are scoped to one enrolled agent and resource, leased for at most two minutes, and expire within five minutes. The agent validates the task type, action, parameters, and expiry before execution. Result output is limited to 8 KiB. Expired tasks are not executed.
+
 ## 8. Agent security
 
 - TLS certificate verification must remain enabled.
@@ -117,17 +116,14 @@ Do not accept arbitrary shell strings as task definitions.
 - Reject unknown task types.
 - Avoid logging credentials or sensitive values.
 - Run without root where possible.
-- Elevate privileges only for explicitly defined operations.
+- The current SSH remediation requires root; do not enable it on a production host until the agent has been reviewed and the recovery process tested.
 - Bound task duration and output size.
 - Do not execute a task twice when it is already completed.
+- The current SSH remediation supports the standard `/etc/ssh/sshd_config.d/*.conf` include only. It rejects unsupported or nested includes, `Match` directives, symlinks, and unsafe drop-ins rather than guessing which setting is effective.
 
 ## 9. Offline behaviour
 
-- Maintain bounded local retry state.
-- Use backoff for connection failures.
-- Do not discard unsent observations immediately.
-- Prevent unbounded disk growth.
-- Report stale state to the control plane when connectivity returns.
+- Durable local retry state and observation buffering are not implemented.
 - Expired tasks must not execute after reconnecting.
 
 ## 10. SSH parity

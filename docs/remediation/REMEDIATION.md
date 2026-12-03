@@ -41,10 +41,12 @@ Adapters:
 
 The orchestrator owns plan validation, approval, queueing, execution state, audit and verification state transitions.
 
+The current implementation queues a typed task to a recently active enrolled agent. It supports only `ssh.disable_password_authentication`; Ansible execution and the other candidate native actions listed below are not implemented.
+
 ## 4. Native action registry
 
 Initial candidate actions:
-- `ssh.disable_password_authentication`
+- `ssh.disable_password_authentication` (implemented with configuration limits below)
 - `package.ensure_version`
 - `service.ensure_state`
 - `file.ensure_permissions`
@@ -62,11 +64,13 @@ Each action defines:
 
 No generic arbitrary command action should be exposed.
 
+The current SSH action requires a Linux agent running as root. It edits `/etc/ssh/sshd_config` directly when there is no include, or adds `/etc/ssh/sshd_config.d/00-bricklayer.conf` for the standard `/etc/ssh/sshd_config.d/*.conf` include. It refuses unsupported include patterns, `Match` directives, nested includes, and unsafe drop-ins. Existing files are backed up to a `.bricklayer.bak` sibling; a newly created drop-in is removed if validation fails. It runs `sshd -t`, reloads `sshd` or `ssh`, and checks `sshd -T`. If validation or reload fails, it restores the prior file state and reports failure.
+
 ## 5. Ansible adapter
 
 Ansible is optional. Basic Bricklayer functionality must work without Ansible installed.
 
-MVP behaviour:
+Required behaviour before Ansible execution is enabled:
 - Detect Ansible runtime.
 - Use administrator-managed playbooks.
 - Resolve playbook from a controlled registry/path.
@@ -109,7 +113,7 @@ Defaults:
 
 Execution success is not equivalent to successful remediation.
 
-Verification must independently inspect the expected state. For example, after changing SSH configuration, Bricklayer should re-collect the effective configuration or parse the relevant configuration with appropriate handling of included files and overrides.
+Verification must independently inspect the expected state. The current agent runs `sshd -T` after the config test and service reload and reports the observed `PasswordAuthentication` setting. The control plane resolves a finding only if that authenticated result reports the expected value. This is agent-reported evidence, not an independent second connection to the host.
 
 Possible statuses:
 - `pending`

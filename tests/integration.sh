@@ -2,13 +2,26 @@
 set -eu
 
 api="${BRICKLAYER_API_URL:-http://localhost:8080}"
+run_id="$(date +%s)-$$"
+: "${BRICKLAYER_BOOTSTRAP_EMAIL:?Set BRICKLAYER_BOOTSTRAP_EMAIL}"
+: "${BRICKLAYER_BOOTSTRAP_PASSWORD:?Set BRICKLAYER_BOOTSTRAP_PASSWORD}"
+: "${BRICKLAYER_APPROVER_EMAIL:?Set BRICKLAYER_APPROVER_EMAIL}"
+: "${BRICKLAYER_APPROVER_PASSWORD:?Set BRICKLAYER_APPROVER_PASSWORD}"
 owner_cookie="$(mktemp)"
 approver_cookie="$(mktemp)"
 trap 'rm -f "$owner_cookie" "$approver_cookie"' EXIT
 
+owner_login="$(python3 -c 'import json,os; print(json.dumps({"email":os.environ["BRICKLAYER_BOOTSTRAP_EMAIL"],"password":os.environ["BRICKLAYER_BOOTSTRAP_PASSWORD"]}))')"
+approver_login="$(python3 -c 'import json,os; print(json.dumps({"email":os.environ["BRICKLAYER_APPROVER_EMAIL"],"password":os.environ["BRICKLAYER_APPROVER_PASSWORD"]}))')"
 curl -fsS -c "$owner_cookie" -H 'Content-Type: application/json' \
-  -d '{"email":"admin@bricklayer.local","password":"bricklayer"}' \
+  -d "$owner_login" \
   "$api/api/v1/auth/login" >/dev/null
+
+integration_slug="integration-$(date +%s)-$$"
+integration_environment_payload="$(INTEGRATION_SLUG="$integration_slug" python3 -c 'import json,os; slug=os.environ["INTEGRATION_SLUG"]; print(json.dumps({"name":"Integration "+slug,"slug":slug,"environment_type":"development"}))')"
+created_environment="$(curl -fsS -b "$owner_cookie" -H 'Content-Type: application/json' \
+  -d "$integration_environment_payload" "$api/api/v1/environments")"
+printf '%s' "$created_environment" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; assert d["slug"].startswith("integration-") and d["environment_type"]=="development"'
 
 token="$(curl -fsS -b "$owner_cookie" -H 'Content-Type: application/json' \
   -d '{"environment_id":"00000000-0000-0000-0000-000000000002","expires_in_seconds":3600}' \
@@ -36,6 +49,9 @@ plan="$(curl -fsS -b "$owner_cookie" -H 'Content-Type: application/json' \
   "$api/api/v1/findings/$finding_id/remediation-plans")"
 plan_id="$(printf '%s' "$plan" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["id"])')"
 plan_version="$(printf '%s' "$plan" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["plan_version"])')"
+plan_list="$(curl -fsS -b "$owner_cookie" "$api/api/v1/remediation-plans")"
+printf '%s' "$plan_list" | EXPECTED_PLAN="$plan_id" EXPECTED_CREATOR="$BRICKLAYER_BOOTSTRAP_EMAIL" \
+  python3 -c 'import json,os,sys; plans=json.load(sys.stdin)["data"]; assert any(p["id"]==os.environ["EXPECTED_PLAN"] and p["creator"]==os.environ["EXPECTED_CREATOR"] for p in plans)'
 
 if curl -sS -o /dev/null -w '%{http_code}' -b "$owner_cookie" -H 'Idempotency-Key: integration-unapproved' \
   -H 'Content-Type: application/json' -d '{"plan_version":'"$plan_version"'}' \
@@ -44,18 +60,40 @@ if curl -sS -o /dev/null -w '%{http_code}' -b "$owner_cookie" -H 'Idempotency-Ke
   exit 1
 fi
 
+if curl -sS -o /dev/null -w '%{http_code}' -b "$owner_cookie" -H 'Content-Type: application/json' \
+  -d '{"plan_version":'"$plan_version"',"comment":"Self-approval must be rejected"}' \
+  "$api/api/v1/remediation-plans/$plan_id/approve" | grep -vq '^403$'; then
+  printf 'self-approval was not blocked\n' >&2
+  exit 1
+fi
+
 curl -fsS -c "$approver_cookie" -H 'Content-Type: application/json' \
-  -d '{"email":"approver@bricklayer.local","password":"approver"}' \
+  -d "$approver_login" \
   "$api/api/v1/auth/login" >/dev/null
 
 curl -fsS -b "$approver_cookie" -H 'Content-Type: application/json' \
   -d '{"plan_version":'"$plan_version"',"comment":"Integration test approval"}' \
   "$api/api/v1/remediation-plans/$plan_id/approve" >/dev/null
 
-first="$(curl -fsS -b "$approver_cookie" -H 'Idempotency-Key: integration-approved-001' \
+rejected_plan="$(curl -fsS -b "$owner_cookie" -H 'Content-Type: application/json' \
+  -d '{"adapter":"native","action_type":"ssh.disable_password_authentication","parameters":{"target":"/etc/ssh/sshd_config","setting":"PasswordAuthentication","value":"no"},"expected_outcome":{"setting":"PasswordAuthentication","value":"no"}}' \
+  "$api/api/v1/findings/$finding_id/remediation-plans")"
+rejected_plan_id="$(printf '%s' "$rejected_plan" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["id"])')"
+rejected_plan_version="$(printf '%s' "$rejected_plan" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["plan_version"])')"
+curl -fsS -b "$approver_cookie" -H 'Content-Type: application/json' \
+  -d '{"plan_version":'"$rejected_plan_version"',"comment":"Integration test rejection"}' \
+  "$api/api/v1/remediation-plans/$rejected_plan_id/reject" >/dev/null
+rejected_status="$(curl -fsS -b "$owner_cookie" "$api/api/v1/remediation-plans" |
+  EXPECTED_PLAN="$rejected_plan_id" python3 -c 'import json,os,sys; plans=json.load(sys.stdin)["data"]; print(next(p["status"] for p in plans if p["id"]==os.environ["EXPECTED_PLAN"]))')"
+if [ "$rejected_status" != "rejected" ]; then
+  printf 'rejected plan was reported as %s\n' "$rejected_status" >&2
+  exit 1
+fi
+
+first="$(curl -fsS -b "$approver_cookie" -H "Idempotency-Key: integration-approved-$run_id" \
   -H 'Content-Type: application/json' -d '{"plan_version":'"$plan_version"'}' \
   "$api/api/v1/remediation-plans/$plan_id/execute")"
-second="$(curl -fsS -b "$approver_cookie" -H 'Idempotency-Key: integration-approved-001' \
+second="$(curl -fsS -b "$approver_cookie" -H "Idempotency-Key: integration-approved-$run_id" \
   -H 'Content-Type: application/json' -d '{"plan_version":'"$plan_version"'}' \
   "$api/api/v1/remediation-plans/$plan_id/execute")"
 
@@ -64,6 +102,33 @@ second_identity="$(printf '%s' "$second" | python3 -c 'import json,sys; d=json.l
 
 if [ "$first_identity" != "$second_identity" ]; then
   printf 'idempotent execution responses differed\n' >&2
+  exit 1
+fi
+
+task="$(curl -fsS -H "X-Agent-Credential: $credential" \
+  "$api/api/v1/agents/tasks")"
+task_id="$(printf '%s' "$task" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])')"
+task_type="$(printf '%s' "$task" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["task_type"])')"
+if [ "$task_type" != "execute_approved_action" ]; then
+  printf 'expected an allowlisted execution task, got %s\n' "$task_type" >&2
+  exit 1
+fi
+
+result="$(curl -fsS -H "X-Agent-Credential: $credential" -H 'Content-Type: application/json' \
+  -d '{"status":"failed","output":"Integration test does not modify the host.","observed_state":{}}' \
+  "$api/api/v1/agents/tasks/$task_id/result")"
+result_status="$(printf '%s' "$result" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["status"])')"
+if [ "$result_status" != "failed" ]; then
+  printf 'failed task was reported as %s\n' "$result_status" >&2
+  exit 1
+fi
+
+agent_id="$(curl -fsS -b "$owner_cookie" "$api/api/v1/agents" |
+  python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; print(next(x["id"] for x in d if x["resource_id"]==sys.argv[1]))' "$resource_id")"
+curl -fsS -b "$owner_cookie" -X POST "$api/api/v1/agents/$agent_id/revoke" >/dev/null
+if curl -sS -o /dev/null -w '%{http_code}' -H "X-Agent-Credential: $credential" \
+  "$api/api/v1/agents/tasks" | grep -vq '^401$'; then
+  printf 'revoked agent credential remained valid\n' >&2
   exit 1
 fi
 
