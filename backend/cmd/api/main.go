@@ -303,14 +303,14 @@ func (s *Store) ensureBootstrapUser(ctx context.Context) error {
 	if email == "" || password == "" || approverEmail == "" || approverPassword == "" {
 		return fmt.Errorf("bootstrap owner and approver email/password environment variables are required")
 	}
-	if email == approverEmail || len(password) < 16 || len(approverPassword) < 16 || password == approverPassword {
-		return fmt.Errorf("bootstrap accounts require distinct emails and distinct passwords of at least 16 characters")
+	if email == approverEmail || password == approverPassword {
+		return fmt.Errorf("bootstrap accounts require distinct emails and passwords")
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	hash, err := s.bootstrapPasswordHash(ctx, email, password)
 	if err != nil {
 		return fmt.Errorf("create bootstrap owner password hash: %w", err)
 	}
-	approverHash, err := bcrypt.GenerateFromPassword([]byte(approverPassword), bcrypt.DefaultCost)
+	approverHash, err := s.bootstrapPasswordHash(ctx, approverEmail, approverPassword)
 	if err != nil {
 		return fmt.Errorf("create bootstrap approver password hash: %w", err)
 	}
@@ -350,6 +350,41 @@ func (s *Store) ensureBootstrapUser(ctx context.Context) error {
 		approverID)
 	if err != nil {
 		return fmt.Errorf("ensure bootstrap approver membership: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) bootstrapPasswordHash(ctx context.Context, email, password string) (string, error) {
+	var existingHash string
+	err := s.db.QueryRow(ctx, `SELECT password_hash FROM users WHERE email=$1`, email).Scan(&existingHash)
+	if err == nil {
+		if err := validateBootstrapPassword(password, existingHash, true); err != nil {
+			return "", err
+		}
+		return existingHash, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return "", fmt.Errorf("look up existing bootstrap account: %w", err)
+	}
+	if err := validateBootstrapPassword(password, "", false); err != nil {
+		return "", err
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return "", fmt.Errorf("hash bootstrap password: %w", err)
+	}
+	return string(hash), nil
+}
+
+func validateBootstrapPassword(password, existingHash string, accountExists bool) error {
+	if accountExists {
+		if err := bcrypt.CompareHashAndPassword([]byte(existingHash), []byte(password)); err != nil {
+			return fmt.Errorf("configured password does not match the existing bootstrap account")
+		}
+		return nil
+	}
+	if len(password) < 16 {
+		return fmt.Errorf("new bootstrap passwords must be at least 16 characters")
 	}
 	return nil
 }

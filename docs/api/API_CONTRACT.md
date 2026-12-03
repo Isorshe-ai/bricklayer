@@ -128,6 +128,8 @@ Execution requires an `Idempotency-Key` header.
 | GET | `/health/live` | Liveness |
 | GET | `/health/ready` | Readiness |
 
+`GET /audit-events` returns up to the 500 most recent events for the authenticated organisation, ordered newest first. Each event includes its actor, action, target, correlation ID, timestamp and metadata; secret values must not be recorded in metadata.
+
 ## 9. Example payloads
 
 ### Create environment
