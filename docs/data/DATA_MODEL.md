@@ -101,7 +101,7 @@ A finding should record:
 - resolution timestamp
 - evidence metadata
 
-Use a stable deduplication identity, such as resource + policy version/rule + finding key, so repeated evaluations update an active finding instead of creating duplicates.
+Use a stable deduplication identity, such as resource + policy version/rule + finding key, so at most one unresolved finding exists per resource/rule. Resolved and false-positive records remain as lifecycle history.
 
 ### Remediation plan
 A plan should record:

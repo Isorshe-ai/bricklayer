@@ -1,15 +1,28 @@
 import { useEffect, useState } from 'react'
 import './App.css'
 
-type Resource = { id: string; name: string; hostname: string; address: string; status: string }
-type Finding = { id: string; title: string; severity: string; status: string; category?: string; evidence: Record<string,string> }
-type Summary = { resources: number; active_findings: number; pending_approvals: number; environments: number }
+type Resource = {
+  id: string; environment_id: string; environment_name: string; name: string
+  hostname: string; address: string; status: string; last_discovery: string
+  discovery_method: string; operating_system: string; os_version: string
+}
+type ResourcePage = { items: Resource[]; total: number; page: number; page_size: number }
+type Observation = { id: string; type: string; key: string; value: unknown; source: string; observed_at: string }
+type Finding = { id: string; resource_id: string; title: string; severity: string; status: string; category?: string; evidence: Record<string,string> }
+type DashboardBreakdown = { id?: string; name: string; count: number }
+type Summary = {
+  resources: number; online_resources: number; recently_seen_resources: number
+  active_findings: number; resources_with_active_findings: number; pending_approvals: number; environments: number
+  resources_by_environment: DashboardBreakdown[]; resources_by_os: DashboardBreakdown[]
+  resources_by_discovery_method: DashboardBreakdown[]; recently_discovered: Resource[]
+}
 type AuthUser = { id:string; email:string; display_name:string; organisation_id:string; role:string }
 type Environment = { id:string; name:string; slug:string; environment_type:string }
 type Agent = { id:string; name:string; agent_version:string; status:string; last_seen_at:string; resource_id:string }
 type DiscoveryJob = { id:string; discovery_method:string; status:string; resource_id?:string; error_summary?:string; created_at:string }
 type Policy = { id:string; name:string; description:string; category:string; severity:string; status:string }
-type Baseline = { id:string; name:string; description:string; state:Record<string,string>; status:string }
+type Baseline = { id:string; name:string; description:string; resource_type:string; environment_id?:string; state:Record<string,string>; status:string }
+type Evaluation = { results:Array<{kind:string;status:string}> }
 type RemediationPlan = { id:string; finding_id:string; resource_id:string; creator:string; adapter:string; action_type:string; status:string; plan_version:number; expires_at:string }
 type Execution = { id:string; plan_id:string; status:string; adapter:string; output:string }
 
@@ -22,9 +35,37 @@ async function api<T>(path: string, options?: RequestInit): Promise<T> {
   return body.data as T
 }
 
+function isStringRecord(value: unknown): value is Record<string,string> {
+  return typeof value==='object' && value!==null && !Array.isArray(value) &&
+    Object.values(value).every(item=>typeof item==='string')
+}
+
+function formatObservation(value: unknown): string {
+  if (typeof value==='string') return value
+  return JSON.stringify(value) ?? String(value)
+}
+
+function isResourceStale(lastDiscovery: string): boolean {
+  const timestamp=Date.parse(lastDiscovery)
+  return Number.isFinite(timestamp) && Date.now()-timestamp>24*60*60*1000
+}
+
 function App() {
-  const [summary,setSummary] = useState<Summary>({resources:0,active_findings:0,pending_approvals:0,environments:1})
+  const [summary,setSummary] = useState<Summary>({
+    resources:0,online_resources:0,recently_seen_resources:0,active_findings:0,
+    resources_with_active_findings:0,pending_approvals:0,environments:0,
+    resources_by_environment:[],resources_by_os:[],resources_by_discovery_method:[],recently_discovered:[],
+  })
   const [resources,setResources] = useState<Resource[]>([])
+  const [resourceTotal,setResourceTotal] = useState(0)
+  const [resourcePage,setResourcePage] = useState(1)
+  const [resourceSearch,setResourceSearch] = useState('')
+  const [resourceStatus,setResourceStatus] = useState('')
+  const [resourceEnvironment,setResourceEnvironment] = useState('')
+  const [resourceLoading,setResourceLoading] = useState(false)
+  const [selectedResource,setSelectedResource] = useState<Resource|null>(null)
+  const [resourceObservations,setResourceObservations] = useState<Observation[]>([])
+  const [resourceDetailTab,setResourceDetailTab] = useState<'overview'|'observations'|'findings'>('overview')
   const [findings,setFindings] = useState<Finding[]>([])
   const [message,setMessage] = useState('')
   const [name,setName] = useState('')
@@ -40,6 +81,10 @@ function App() {
   const [environmentName,setEnvironmentName] = useState('')
   const [environmentSlug,setEnvironmentSlug] = useState('')
   const [environmentType,setEnvironmentType] = useState('production')
+  const [baselineName,setBaselineName] = useState('')
+  const [baselineDescription,setBaselineDescription] = useState('')
+  const [baselineEnvironment,setBaselineEnvironment] = useState('')
+  const [baselineState,setBaselineState] = useState('{\n  "PasswordAuthentication": "no",\n  "PermitRootLogin": "no"\n}')
   const [jobs,setJobs] = useState<DiscoveryJob[]>([])
   const [enrollmentToken,setEnrollmentToken] = useState('')
   const [knownHostKey,setKnownHostKey] = useState('')
@@ -54,6 +99,20 @@ function App() {
   const [plans,setPlans] = useState<RemediationPlan[]>([])
   const [executions,setExecutions] = useState<Execution[]>([])
   const [executionKeys,setExecutionKeys] = useState<Record<string,string>>({})
+
+  const loadResources = async (page=resourcePage) => {
+    const params=new URLSearchParams({page:String(page),page_size:'10'})
+    if(resourceSearch.trim()) params.set('search',resourceSearch.trim())
+    if(resourceStatus) params.set('status',resourceStatus)
+    if(resourceEnvironment) params.set('environment_id',resourceEnvironment)
+    setResourceLoading(true)
+    try {
+      const result=await api<ResourcePage>(`/resources?${params.toString()}`)
+      setResources(result.items)
+      setResourceTotal(result.total)
+      setResourcePage(result.page)
+    } finally {setResourceLoading(false)}
+  }
 
   const login = async (event: React.FormEvent) => {
     event.preventDefault()
@@ -70,9 +129,8 @@ function App() {
   }
 
   const refresh = async () => {
-    const [nextSummary,nextResources,nextFindings,nextAgents,nextJobs,nextPolicies,nextBaselines,nextPlans,nextExecutions,nextEnvironments] = await Promise.all([
+    const [nextSummary,nextFindings,nextAgents,nextJobs,nextPolicies,nextBaselines,nextPlans,nextExecutions,nextEnvironments] = await Promise.all([
       api<Summary>('/dashboard/summary'),
-      api<Resource[]>('/resources'),
       api<Finding[]>('/findings'),
       api<Agent[]>('/agents'),
       api<DiscoveryJob[]>('/discovery/jobs'),
@@ -82,9 +140,10 @@ function App() {
       api<Execution[]>('/executions'),
       api<Environment[]>('/environments'),
     ])
-    setSummary(nextSummary); setResources(nextResources); setFindings(nextFindings); setAgents(nextAgents); setJobs(nextJobs); setPolicies(nextPolicies); setBaselines(nextBaselines); setPlans(nextPlans); setExecutions(nextExecutions)
+    setSummary(nextSummary); setFindings(nextFindings); setAgents(nextAgents); setJobs(nextJobs); setPolicies(nextPolicies); setBaselines(nextBaselines); setPlans(nextPlans); setExecutions(nextExecutions)
     setEnvironments(nextEnvironments)
     setSelectedEnvironment(current=>nextEnvironments.some(environment=>environment.id===current)?current:(nextEnvironments[0]?.id ?? ''))
+    await loadResources(resourcePage)
   }
   useEffect(()=>{
     api<AuthUser>('/auth/me')
@@ -120,9 +179,53 @@ function App() {
 
   const evaluate = async (resourceId:string) => {
     try {
-      await api<unknown>('/policies/evaluate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({resource_id:resourceId})})
-      setMessage('Policy evaluation complete'); await refresh()
+      const evaluation=await api<Evaluation>('/policies/evaluate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({resource_id:resourceId})})
+      const findingCount=evaluation.results.filter(result=>result.status==='finding').length
+      const inconclusiveCount=evaluation.results.filter(result=>result.status==='inconclusive').length
+      setMessage(`Evaluation complete: ${findingCount} finding(s), ${inconclusiveCount} inconclusive check(s).`)
+      await refresh()
     } catch(error){setMessage(error instanceof Error?error.message:'Evaluation failed')}
+  }
+
+  const openResource = async (resourceId:string) => {
+    try {
+      const [resource,observations]=await Promise.all([
+        api<Resource>(`/resources/${resourceId}`),
+        api<Observation[]>(`/resources/${resourceId}/observations`),
+      ])
+      setSelectedResource(resource)
+      setResourceObservations(observations)
+      setResourceDetailTab('overview')
+    } catch(error){setMessage(error instanceof Error?error.message:'Unable to load resource details')}
+  }
+
+  const filterResources = (event:React.FormEvent) => {
+    event.preventDefault()
+    setResourcePage(1)
+    loadResources(1).catch(error=>setMessage(error instanceof Error?error.message:'Unable to load resources'))
+  }
+
+  const createBaseline = async (event:React.FormEvent) => {
+    event.preventDefault()
+    let parsedState:unknown
+    try {parsedState=JSON.parse(baselineState)} catch {setMessage('Baseline state must be valid JSON');return}
+    if(!isStringRecord(parsedState) || Object.keys(parsedState).length===0){
+      setMessage('Baseline state must be a non-empty JSON object with string values')
+      return
+    }
+    try {
+      await api<Baseline>('/baselines',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+        name:baselineName,
+        description:baselineDescription,
+        resource_type:'linux_server',
+        environment_id:baselineEnvironment,
+        state:parsedState,
+      })})
+      setBaselineName('')
+      setBaselineDescription('')
+      setMessage('Baseline created and included in resource evaluation')
+      await refresh()
+    } catch(error){setMessage(error instanceof Error?error.message:'Unable to create baseline')}
   }
 
   const createEnrollmentToken = async () => {
@@ -168,6 +271,12 @@ function App() {
   }
 
   const navigateTo = (section:string) => document.getElementById(section)?.scrollIntoView({behavior:'smooth',block:'start'})
+  const selectedResourceFindings=selectedResource?findings.filter(finding=>finding.resource_id===selectedResource.id):[]
+  const dashboardBreakdowns:{title:string;items:DashboardBreakdown[]}[]=[
+    {title:'Resources by environment',items:summary.resources_by_environment},
+    {title:'Resources by operating system',items:summary.resources_by_os},
+    {title:'Resources by discovery method',items:summary.resources_by_discovery_method},
+  ]
 
   if (!authChecked) {
     return <div className="login-screen"><div className="login-card"><p className="eyebrow">Bricklayer</p><h1>Checking session</h1></div></div>
@@ -201,10 +310,27 @@ function App() {
       <main id="overview">
         <header><div><p className="eyebrow">Operations intelligence</p><h1>Infrastructure posture</h1></div><div className="header-actions"><span className="live-dot">Control plane live</span><button className="profile" onClick={()=>refresh().catch(error=>setMessage(error instanceof Error?error.message:'Unable to refresh data'))}>Refresh data</button><button className="profile" onClick={logout}>{authUser.display_name || authUser.email} · Sign out</button></div></header>
         {message && <div className="notice">{message}</div>}
-        <section className="metrics">
-          <article><span>Resources</span><strong>{summary.resources}</strong><small>Across {summary.environments} environment</small></article>
-          <article><span>Active findings</span><strong>{summary.active_findings}</strong><small>Require attention</small></article>
-          <article><span>Pending approvals</span><strong>{summary.pending_approvals}</strong><small>Production changes</small></article>
+        <section className="metrics dashboard-metrics">
+          <article><span>Total resources</span><strong>{summary.resources}</strong><small>Across {summary.environments} environments</small></article>
+          <article><span>Online</span><strong>{summary.online_resources}</strong><small>Healthy and seen in the last 5 minutes</small></article>
+          <article><span>Seen in 24 hours</span><strong>{summary.recently_seen_resources}</strong><small>Recently reporting or discovered</small></article>
+          <article><span>Active findings</span><strong>{summary.active_findings}</strong><small>Unresolved, excluding accepted risk</small></article>
+          <article><span>Resources with findings</span><strong>{summary.resources_with_active_findings}</strong><small>Need operator attention</small></article>
+          <article><span>Pending approvals</span><strong>{summary.pending_approvals}</strong><small>Awaiting an approver</small></article>
+          <article><span>Environments</span><strong>{summary.environments}</strong><small>In this organisation</small></article>
+        </section>
+        <section className="dashboard-panels">
+          {dashboardBreakdowns.map(breakdown=><article className="panel" key={breakdown.title}>
+            <div className="panel-title"><div><p className="eyebrow">Inventory overview</p><h2>{breakdown.title}</h2></div></div>
+            {breakdown.items.length===0?<p className="empty">No inventory data yet.</p>:breakdown.items.map(item=><div className="dashboard-distribution" key={item.id||item.name}><span>{item.name}</span><strong>{item.count}</strong></div>)}
+          </article>)}
+          <article className="panel">
+            <div className="panel-title"><div><p className="eyebrow">Latest activity</p><h2>Recently discovered</h2></div></div>
+            {summary.recently_discovered.length===0?<p className="empty">No resources have been discovered.</p>:summary.recently_discovered.map(resource=><div className="dashboard-recent-resource" key={resource.id}>
+              <div><strong>{resource.name}</strong><small>{resource.environment_name} · {resource.status} · {new Date(resource.last_discovery).toLocaleString()}</small></div>
+              <button onClick={()=>openResource(resource.id)}>Details</button>
+            </div>)}
+          </article>
         </section>
         <section className="grid" id="infrastructure">
           <article className="panel">
@@ -241,9 +367,37 @@ function App() {
           </article>
           <article className="panel">
             <div className="panel-title"><div><p className="eyebrow">Inventory</p><h2>Resources</h2></div></div>
-            {resources.length===0?<p className="empty">No resources have been discovered.</p>:resources.map(resource=><div className="resource" key={resource.id}><div><strong>{resource.name}</strong><small>{resource.hostname} · {resource.address}</small></div><button onClick={()=>evaluate(resource.id)}>Evaluate</button></div>)}
+            <form className="inventory-filters" onSubmit={filterResources}>
+              <label>Search<input value={resourceSearch} onChange={event=>setResourceSearch(event.target.value)} placeholder="Name, hostname, or address" maxLength={100} /></label>
+              <label>Environment<select value={resourceEnvironment} onChange={event=>setResourceEnvironment(event.target.value)}><option value="">All environments</option>{environments.map(environment=><option key={environment.id} value={environment.id}>{environment.name}</option>)}</select></label>
+              <label>Status<select value={resourceStatus} onChange={event=>setResourceStatus(event.target.value)}><option value="">All statuses</option>{['healthy','stale','degraded','offline','unknown'].map(status=><option key={status} value={status}>{status}</option>)}</select></label>
+              <button className="primary" type="submit" disabled={resourceLoading}>{resourceLoading?'Loading…':'Apply filters'}</button>
+            </form>
+            {resources.length===0?<p className="empty">{resourceLoading?'Loading resources…':'No matching resources.'}</p>:resources.map(resource=><div className="resource" key={resource.id}><div><strong>{resource.name}</strong><small>{resource.hostname || 'Hostname unavailable'} · {resource.address || 'Address unavailable'} · {resource.environment_name || 'Unknown environment'} · {resource.status}{isResourceStale(resource.last_discovery)?' · stale':''}</small><small>{[resource.operating_system,resource.os_version].filter(Boolean).join(' ')}{resource.discovery_method?` · via ${resource.discovery_method}`:''}</small></div><div className="resource-actions"><button onClick={()=>openResource(resource.id)}>Details</button><button onClick={()=>evaluate(resource.id)}>Evaluate</button></div></div>)}
+            <div className="inventory-pagination">
+              <small>{resourceTotal===0?'0 resources':`${(resourcePage-1)*10+1}–${Math.min(resourcePage*10,resourceTotal)} of ${resourceTotal}`}</small>
+              <div><button disabled={resourceLoading||resourcePage<=1} onClick={()=>loadResources(resourcePage-1).catch(error=>setMessage(error instanceof Error?error.message:'Unable to load resources'))}>Previous</button><button disabled={resourceLoading||resourcePage*10>=resourceTotal} onClick={()=>loadResources(resourcePage+1).catch(error=>setMessage(error instanceof Error?error.message:'Unable to load resources'))}>Next</button></div>
+            </div>
           </article>
         </section>
+        {selectedResource && <section className="panel inventory-detail">
+          <div className="panel-title inventory-detail-heading">
+            <div><p className="eyebrow">Resource detail</p><h2>{selectedResource.name}</h2><small>{selectedResource.hostname || 'Hostname unavailable'} · {selectedResource.environment_name || 'Unknown environment'}</small></div>
+            <button onClick={()=>setSelectedResource(null)}>Close</button>
+          </div>
+          <div className="inventory-tabs" role="tablist" aria-label="Resource detail">
+            {(['overview','observations','findings'] as const).map(tab=><button key={tab} role="tab" aria-selected={resourceDetailTab===tab} className={resourceDetailTab===tab?'selected':''} onClick={()=>setResourceDetailTab(tab)}>{tab}</button>)}
+          </div>
+          {resourceDetailTab==='overview' && <div className="inventory-facts">
+            <div><span>Status</span><strong>{selectedResource.status}{isResourceStale(selectedResource.last_discovery)?' · stale':''}</strong></div>
+            <div><span>Operating system</span><strong>{[selectedResource.operating_system,selectedResource.os_version].filter(Boolean).join(' ') || 'Not observed'}</strong></div>
+            <div><span>Address</span><strong>{selectedResource.address || 'Not reported'}</strong></div>
+            <div><span>Discovery</span><strong>{selectedResource.discovery_method || 'Unknown'} · {new Date(selectedResource.last_discovery).toLocaleString()}</strong></div>
+            <div><span>Observation count</span><strong>{resourceObservations.length}</strong></div>
+          </div>}
+          {resourceDetailTab==='observations' && (resourceObservations.length===0?<p className="empty">No observations are available for this resource.</p>:<div className="observation-list">{resourceObservations.map(observation=><div className="observation-row" key={observation.id}><div><strong>{observation.type} · {observation.key}</strong><small>{observation.source} · {new Date(observation.observed_at).toLocaleString()}</small></div><code>{formatObservation(observation.value)}</code></div>)}</div>)}
+          {resourceDetailTab==='findings' && (selectedResourceFindings.length===0?<p className="empty">No findings are associated with this resource.</p>:selectedResourceFindings.map(finding=><div className="finding" key={finding.id}><span className={`severity ${finding.severity}`}>{finding.severity}</span><div><strong>{finding.title}</strong><small>{finding.status} · {finding.category || 'security'}</small></div><button onClick={()=>navigateTo('findings')}>Open findings</button></div>))}
+        </section>}
         <section className="grid" id="remediation">
           <article className="panel">
             <div className="panel-title"><div><p className="eyebrow">Controlled change</p><h2>Remediation plans</h2></div></div>
@@ -256,7 +410,7 @@ function App() {
         </section>
         <section className="panel findings" id="findings">
           <div className="panel-title"><div><p className="eyebrow">Security posture</p><h2>Findings</h2></div></div>
-          {findings.length===0?<p className="empty">No active findings.</p>:findings.map(finding=><div className="finding" key={finding.id}><span className={`severity ${finding.severity}`}>{finding.severity}</span><div><strong>{finding.title}</strong><small>{finding.status} · {finding.category || 'security'} · {finding.evidence?.observed ?? 'evidence available'}</small></div>{finding.status==='active'&&<button onClick={()=>acknowledgeFinding(finding.id)}>Acknowledge</button>}{['active','acknowledged','in_progress'].includes(finding.status)&&<button onClick={()=>remediate(finding.id)}>Create remediation plan</button>}</div>)}
+          {findings.length===0?<p className="empty">No active findings.</p>:findings.map(finding=><div className="finding" key={finding.id}><span className={`severity ${finding.severity}`}>{finding.severity}</span><div><strong>{finding.title}</strong><small>{finding.status} · {finding.category || 'security'} · {finding.evidence?.observed ?? 'evidence available'}</small></div>{finding.status==='active'&&<button onClick={()=>acknowledgeFinding(finding.id)}>Acknowledge</button>}{['active','acknowledged','in_progress'].includes(finding.status)&&finding.evidence?.setting==='PasswordAuthentication'&&finding.evidence?.expected==='no'&&<button onClick={()=>remediate(finding.id)}>Create remediation plan</button>}</div>)}
         </section>
         <section className="panel findings">
           <div className="panel-title"><div><p className="eyebrow">Discovery queue</p><h2>Jobs</h2></div></div>
@@ -269,7 +423,14 @@ function App() {
           </article>
           <article className="panel">
             <div className="panel-title"><div><p className="eyebrow">Expected state</p><h2>Baselines</h2></div></div>
-            {baselines.length===0?<p className="empty">No baselines configured.</p>:baselines.map(baseline=><div className="resource" key={baseline.id}><div><strong>{baseline.name}</strong><small>{baseline.status} · {Object.entries(baseline.state || {}).map(([key,value])=>`${key}=${value}`).join(', ')}</small></div></div>)}
+            <form onSubmit={createBaseline}>
+              <label>Name<input value={baselineName} onChange={event=>setBaselineName(event.target.value)} placeholder="Linux secure SSH" required /></label>
+              <label>Description<input value={baselineDescription} onChange={event=>setBaselineDescription(event.target.value)} placeholder="Required server configuration" /></label>
+              <label>Environment scope<select value={baselineEnvironment} onChange={event=>setBaselineEnvironment(event.target.value)}><option value="">All environments</option>{environments.map(environment=><option key={environment.id} value={environment.id}>{environment.name}</option>)}</select></label>
+              <label>Expected settings (JSON)<textarea value={baselineState} onChange={event=>setBaselineState(event.target.value)} rows={5} required /></label>
+              <button className="primary" type="submit">Create baseline</button>
+            </form>
+            {baselines.length===0?<p className="empty">No baselines configured.</p>:baselines.map(baseline=><div className="resource" key={baseline.id}><div><strong>{baseline.name}</strong><small>{baseline.status} · {baseline.environment_id?environments.find(environment=>environment.id===baseline.environment_id)?.name ?? 'scoped environment':'all environments'} · {Object.entries(baseline.state || {}).map(([key,value])=>`${key}=${value}`).join(', ')}</small></div></div>)}
           </article>
         </section>
       </main>

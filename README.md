@@ -55,20 +55,24 @@ The UI accepts either a password or private key (with an optional passphrase) fo
 
 ### Baselines and findings
 
-The implementation seeds a Linux Secure SSH baseline and evaluates two hard-coded policy checks:
+Enabled policies are loaded from their latest stored policy versions and support the `equals` operator for Linux observations. The API also supports creating environment-scoped or global Linux baselines with string-valued expected settings. Resource evaluation checks the latest observation against policies and applicable baselines, creates evidence-backed findings for drift, and resolves findings when observed state becomes compliant. Baseline settings already enforced by an identical policy are reported as covered by that policy to avoid duplicate findings.
 
-- SSH password authentication must be disabled.
-- Direct SSH root login must be disabled.
+Create a baseline:
 
-Evaluate a resource with:
-
-```bash
-curl -b /tmp/bricklayer-cookie -H 'Content-Type: application/json' \
-  -d '{"resource_id":"<resource-uuid>"}' \
-  http://localhost:8080/api/v1/policies/evaluate
+```json
+{
+  "name": "Linux secure SSH",
+  "description": "Required SSH daemon settings",
+  "resource_type": "linux_server",
+  "environment_id": "<environment-uuid>",
+  "state": {
+    "PasswordAuthentication": "no",
+    "PermitRootLogin": "no"
+  }
+}
 ```
 
-Repeated evaluations update the existing evidence-backed finding instead of creating duplicates. Operators can acknowledge findings through `PATCH /api/v1/findings/{id}`. Policy definitions are not yet evaluated generically from the database.
+Use `POST /api/v1/baselines` to create one; omit `environment_id` to apply it to all environments. Evaluate a resource with `POST /api/v1/policies/evaluate` and `{"resource_id":"<resource-uuid>"}`. Repeated evaluations update existing findings instead of creating duplicates. Operators can acknowledge findings through `PATCH /api/v1/findings/{id}`. Policy authoring and operators beyond `equals` are not yet supported.
 
 ### Remediation
 

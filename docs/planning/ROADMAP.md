@@ -51,27 +51,27 @@ Exit: users can securely manage an organisation and its environments.
 Exit: both onboarding methods discover supported Linux servers.
 
 ### M3 — Inventory
-- [ ] Resource list/detail APIs.
-- [ ] Observation queries.
+- [x] Resource list/detail APIs.
+- [x] Observation queries.
 - [ ] Resource relationships.
-- [ ] Dashboard summary.
-- [ ] Inventory UI.
-- [ ] Resource detail tabs.
-- [ ] Search, filtering and pagination.
-- [ ] Stale discovery indicators.
+- [x] Dashboard summary.
+- [x] Inventory UI.
+- [x] Resource detail tabs.
+- [x] Search, filtering and pagination.
+- [x] Stale discovery indicators.
 
 Exit: operators can inspect infrastructure state across environments.
 
 ### M4 — Baselines and drift
-- [ ] Policy schema.
-- [ ] Baseline schema.
-- [ ] Policy versioning.
-- [ ] Evaluation engine.
-- [ ] Baseline comparison.
-- [ ] Drift detection.
-- [ ] Finding lifecycle and deduplication.
-- [ ] Initial Linux policies.
-- [ ] Findings UI and tests.
+- [x] Policy schema.
+- [x] Baseline schema.
+- [x] Policy versioning.
+- [x] Evaluation engine for stored `equals` rules.
+- [x] Environment-scoped and global baseline comparison.
+- [x] Drift detection.
+- [x] Finding lifecycle and deduplication.
+- [x] Initial Linux policies.
+- [x] Findings UI and integration tests.
 
 Exit: an intentional configuration change generates a finding with evidence.
 

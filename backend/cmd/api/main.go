@@ -43,13 +43,17 @@ type Environment struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 type Resource struct {
-	ID            string    `json:"id"`
-	EnvironmentID string    `json:"environment_id"`
-	Name          string    `json:"name"`
-	Hostname      string    `json:"hostname"`
-	Address       string    `json:"address"`
-	Status        string    `json:"status"`
-	LastDiscovery time.Time `json:"last_discovery"`
+	ID              string    `json:"id"`
+	EnvironmentID   string    `json:"environment_id"`
+	EnvironmentName string    `json:"environment_name"`
+	Name            string    `json:"name"`
+	Hostname        string    `json:"hostname"`
+	Address         string    `json:"address"`
+	Status          string    `json:"status"`
+	LastDiscovery   time.Time `json:"last_discovery"`
+	DiscoveryMethod string    `json:"discovery_method"`
+	OperatingSystem string    `json:"operating_system"`
+	OSVersion       string    `json:"os_version"`
 }
 type Observation struct {
 	ID         string      `json:"id"`
@@ -1324,37 +1328,7 @@ func main() {
 		}
 	})
 
-	mux.HandleFunc("/api/v1/resources", func(w http.ResponseWriter, r *http.Request) {
-		user, ok := s.requireAuth(w, r)
-		if !ok {
-			return
-		}
-		if s.db != nil {
-			rows, err := s.db.Query(r.Context(),
-				`SELECT id::text,environment_id::text,name,COALESCE(hostname,''),COALESCE(primary_ip,''),status,COALESCE(last_discovery,created_at)
-				 FROM resources WHERE organisation_id=$1`,
-				user.OrganisationID)
-			if err == nil {
-				out := make([]Resource, 0)
-				defer rows.Close()
-				for rows.Next() {
-					var resource Resource
-					if err := rows.Scan(&resource.ID, &resource.EnvironmentID, &resource.Name, &resource.Hostname, &resource.Address, &resource.Status, &resource.LastDiscovery); err == nil {
-						out = append(out, resource)
-					}
-				}
-				writeJSON(w, r, http.StatusOK, out)
-				return
-			}
-		}
-		s.mu.RLock()
-		out := make([]Resource, 0, len(s.resources))
-		for _, v := range s.resources {
-			out = append(out, v)
-		}
-		s.mu.RUnlock()
-		writeJSON(w, r, 200, out)
-	})
+	mux.HandleFunc("/api/v1/resources", s.handleResources)
 	mux.HandleFunc("/api/v1/resources/", func(w http.ResponseWriter, r *http.Request) {
 		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 		if len(parts) < 4 {
@@ -1375,11 +1349,28 @@ func main() {
 			return
 		}
 		if len(parts) == 4 {
+			if r.Method != http.MethodGet {
+				writeError(w, r, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Method not allowed.", nil)
+				return
+			}
 			var dbRes Resource
 			err := s.db.QueryRow(r.Context(),
-				`SELECT id::text,environment_id::text,name,COALESCE(hostname,''),COALESCE(primary_ip,''),status,COALESCE(last_discovery,created_at)
-				 FROM resources WHERE id=$1 AND organisation_id=$2`,
-				rid, user.OrganisationID).Scan(&dbRes.ID, &dbRes.EnvironmentID, &dbRes.Name, &dbRes.Hostname, &dbRes.Address, &dbRes.Status, &dbRes.LastDiscovery)
+				`SELECT r.id::text,r.environment_id::text,COALESCE(e.name,''),r.name,
+				        COALESCE(r.hostname,''),COALESCE(r.primary_ip,''),r.status,
+				        COALESCE(r.last_discovery,r.created_at),r.discovery_method,
+				        COALESCE(os.value->>'name',''),COALESCE(os.value->>'version','')
+				 FROM resources r
+				 LEFT JOIN environments e ON e.id=r.environment_id
+				 LEFT JOIN LATERAL (
+				   SELECT value FROM observations
+				   WHERE resource_id=r.id AND observation_key='os'
+				   ORDER BY observed_at DESC,ingested_at DESC LIMIT 1
+				 ) os ON true
+				 WHERE r.id=$1 AND r.organisation_id=$2`,
+				rid, user.OrganisationID).Scan(
+				&dbRes.ID, &dbRes.EnvironmentID, &dbRes.EnvironmentName, &dbRes.Name,
+				&dbRes.Hostname, &dbRes.Address, &dbRes.Status, &dbRes.LastDiscovery,
+				&dbRes.DiscoveryMethod, &dbRes.OperatingSystem, &dbRes.OSVersion)
 			if err != nil {
 				writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "Resource not found.", nil)
 				return
@@ -1431,9 +1422,19 @@ func main() {
 					var observation Observation
 					var value []byte
 					if err := rows.Scan(&observation.ID, &observation.ResourceID, &observation.Type, &observation.Key, &value, &observation.Source, &observation.ObservedAt); err == nil {
-						_ = json.Unmarshal(value, &observation.Value)
+						if err := json.Unmarshal(value, &observation.Value); err != nil {
+							writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "A stored observation has invalid data.", nil)
+							return
+						}
 						out = append(out, observation)
+					} else {
+						writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to read observations.", nil)
+						return
 					}
+				}
+				if err := rows.Err(); err != nil {
+					writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to read observations.", nil)
+					return
 				}
 				writeJSON(w, r, 200, out)
 				return
@@ -1509,138 +1510,8 @@ func main() {
 		}
 	})
 
-	mux.HandleFunc("/api/v1/baselines", func(w http.ResponseWriter, r *http.Request) {
-		user, ok := s.requireAuth(w, r)
-		if !ok {
-			return
-		}
-		rows, err := s.db.Query(r.Context(),
-			`SELECT id::text,name,COALESCE(description,''),resource_type,state,status,created_at
-			 FROM baselines WHERE organisation_id=$1 ORDER BY name`,
-			user.OrganisationID)
-		if err != nil {
-			writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to list baselines.", nil)
-			return
-		}
-		defer rows.Close()
-		type Baseline struct {
-			ID           string      `json:"id"`
-			Name         string      `json:"name"`
-			Description  string      `json:"description"`
-			ResourceType string      `json:"resource_type"`
-			State        interface{} `json:"state"`
-			Status       string      `json:"status"`
-			CreatedAt    time.Time   `json:"created_at"`
-		}
-		out := make([]Baseline, 0)
-		for rows.Next() {
-			var baseline Baseline
-			var state []byte
-			if err := rows.Scan(&baseline.ID, &baseline.Name, &baseline.Description, &baseline.ResourceType, &state, &baseline.Status, &baseline.CreatedAt); err == nil {
-				_ = json.Unmarshal(state, &baseline.State)
-				out = append(out, baseline)
-			}
-		}
-		writeJSON(w, r, http.StatusOK, out)
-	})
-
-	mux.HandleFunc("/api/v1/policies/evaluate", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeError(w, r, 405, "METHOD_NOT_ALLOWED", "Method not allowed", nil)
-			return
-		}
-		user, ok := s.requireAuth(w, r)
-		if !ok {
-			return
-		}
-		var payload struct {
-			ResourceID string `json:"resource_id"`
-			PolicyID   string `json:"policy_id"`
-		}
-		if !decode(w, r, &payload) {
-			return
-		}
-		var resourceOrganisation string
-		if err := s.db.QueryRow(r.Context(), `SELECT organisation_id::text FROM resources WHERE id=$1`, payload.ResourceID).Scan(&resourceOrganisation); err != nil || resourceOrganisation != user.OrganisationID {
-			writeError(w, r, http.StatusForbidden, "FORBIDDEN", "Resource does not belong to your organisation.", nil)
-			return
-		}
-
-		policies := []struct {
-			ID                                                                          string
-			Name, Description, Category, Severity, DedupKey, Key, Expected, Remediation string
-		}{
-			{"00000000-0000-0000-0000-000000000101", "SSH Password Authentication", "PasswordAuthentication must be disabled on managed Linux servers.", "ssh", "high", "ssh.password-authentication", "PasswordAuthentication", "no", "Set PasswordAuthentication no in sshd_config and reload SSH."},
-			{"00000000-0000-0000-0000-000000000102", "SSH Root Login", "PermitRootLogin must be disabled on managed Linux servers.", "ssh", "critical", "ssh.permit-root-login", "PermitRootLogin", "no", "Set PermitRootLogin no in sshd_config and reload SSH."},
-		}
-		results := make([]map[string]interface{}, 0)
-		now := time.Now().UTC()
-		for _, policy := range policies {
-			if payload.PolicyID != "" && payload.PolicyID != policy.ID {
-				continue
-			}
-			var valueJSON []byte
-			err := s.db.QueryRow(r.Context(),
-				`SELECT value FROM observations
-				 WHERE organisation_id=$1 AND resource_id=$2 AND observation_key=$3
-				 ORDER BY observed_at DESC, ingested_at DESC LIMIT 1`,
-				user.OrganisationID, payload.ResourceID, policy.Key).Scan(&valueJSON)
-			if err != nil {
-				results = append(results, map[string]interface{}{"policy_id": policy.ID, "compliant": nil, "status": "inconclusive", "setting": policy.Key})
-				continue
-			}
-			var observedValue interface{}
-			_ = json.Unmarshal(valueJSON, &observedValue)
-			observed := fmtString(observedValue)
-			evidenceJSON, _ := json.Marshal(map[string]interface{}{"setting": policy.Key, "observed": observed, "expected": policy.Expected, "policy_id": policy.ID})
-			compliant := observed == policy.Expected
-			if !compliant {
-				var existingID string
-				err := s.db.QueryRow(r.Context(),
-					`SELECT id::text FROM findings
-					 WHERE organisation_id=$1 AND resource_id=$2 AND deduplication_key=$3
-					   AND status NOT IN ('resolved','false_positive')
-					 LIMIT 1`,
-					user.OrganisationID, payload.ResourceID, policy.DedupKey).Scan(&existingID)
-				if err == nil {
-					_, _ = s.db.Exec(r.Context(),
-						`UPDATE findings SET status='active',category=$1,evidence=$2,last_detected_at=$3,description=$4 WHERE id=$5`,
-						policy.Category, evidenceJSON, now, policy.Description, existingID)
-					s.findings[existingID] = Finding{ID: existingID, ResourceID: payload.ResourceID, Title: policy.Name, Description: policy.Description, Severity: policy.Severity, Category: policy.Category, Status: "active", Evidence: map[string]interface{}{"setting": policy.Key, "observed": observed, "expected": policy.Expected}, LastDetected: now}
-				} else {
-					findingID := id("finding")
-					_, err = s.db.Exec(r.Context(),
-						`INSERT INTO findings (id,organisation_id,resource_id,policy_version_id,title,description,severity,status,deduplication_key,evidence,first_detected_at,last_detected_at,category)
-						 VALUES ($1,$2,$3,NULL,$4,$5,$6,'active',$7,$8,$9,$9,$10)
-						 ON CONFLICT (resource_id,deduplication_key,status) DO UPDATE SET
-						   evidence=EXCLUDED.evidence,last_detected_at=EXCLUDED.last_detected_at`,
-						findingID, user.OrganisationID, payload.ResourceID, policy.Name, policy.Description, policy.Severity, policy.DedupKey, evidenceJSON, now, policy.Category)
-					s.auditEvent("system", "finding.created", "finding", findingID, requestID(r), map[string]interface{}{"deduplication_key": policy.DedupKey, "evidence": map[string]interface{}{"setting": policy.Key, "observed": observed, "expected": policy.Expected}})
-					s.findings[findingID] = Finding{ID: findingID, ResourceID: payload.ResourceID, Title: policy.Name, Description: policy.Description, Severity: policy.Severity, Category: policy.Category, Status: "active", Evidence: map[string]interface{}{"setting": policy.Key, "observed": observed, "expected": policy.Expected}, FirstDetected: now, LastDetected: now}
-				}
-			} else {
-				_, _ = s.db.Exec(r.Context(),
-					`UPDATE findings SET status='resolved',resolution_time=$1
-					 WHERE organisation_id=$2 AND resource_id=$3 AND deduplication_key=$4
-					   AND status NOT IN ('resolved','false_positive')`,
-					now, user.OrganisationID, payload.ResourceID, policy.DedupKey)
-				for findingID, finding := range s.findings {
-					if finding.ResourceID == payload.ResourceID && finding.Description == policy.Description {
-						finding.Status = "resolved"
-						s.findings[findingID] = finding
-					}
-				}
-			}
-			results = append(results, map[string]interface{}{"policy_id": policy.ID, "compliant": compliant, "status": map[bool]string{true: "compliant", false: "finding"}[compliant], "setting": policy.Key, "observed": observed, "expected": policy.Expected, "remediation_guidance": policy.Remediation})
-		}
-		compliantCount := 0
-		for _, result := range results {
-			if result["compliant"] == true {
-				compliantCount++
-			}
-		}
-		writeJSON(w, r, http.StatusOK, map[string]interface{}{"resource_id": payload.ResourceID, "compliant": compliantCount == len(results), "results": results})
-	})
+	mux.HandleFunc("/api/v1/baselines", s.handleBaselines)
+	mux.HandleFunc("/api/v1/policies/evaluate", s.handlePolicyEvaluation)
 	mux.HandleFunc("/api/v1/findings", func(w http.ResponseWriter, r *http.Request) {
 		user, ok := s.requireAuth(w, r)
 		if !ok {
@@ -2080,37 +1951,7 @@ func main() {
 		s.mu.RUnlock()
 		writeJSON(w, r, 200, out)
 	})
-	mux.HandleFunc("/api/v1/dashboard/summary", func(w http.ResponseWriter, r *http.Request) {
-		user, ok := s.requireAuth(w, r)
-		if !ok {
-			return
-		}
-		if s.db != nil {
-			var resources, active, pending, environments int
-			_ = s.db.QueryRow(r.Context(), `SELECT count(*) FROM resources WHERE organisation_id=$1`, user.OrganisationID).Scan(&resources)
-			_ = s.db.QueryRow(r.Context(), `SELECT count(*) FROM findings WHERE organisation_id=$1 AND status='active'`, user.OrganisationID).Scan(&active)
-			_ = s.db.QueryRow(r.Context(), `SELECT count(*) FROM remediation_plans WHERE organisation_id=$1 AND status='awaiting_approval'`, user.OrganisationID).Scan(&pending)
-			_ = s.db.QueryRow(r.Context(), `SELECT count(*) FROM environments WHERE organisation_id=$1`, user.OrganisationID).Scan(&environments)
-			writeJSON(w, r, http.StatusOK, map[string]int{"resources": resources, "active_findings": active, "pending_approvals": pending, "environments": environments})
-			return
-		}
-		s.mu.RLock()
-		active := 0
-		pending := 0
-		for _, f := range s.findings {
-			if f.Status == "active" {
-				active++
-			}
-		}
-		for _, p := range s.plans {
-			if p.Status == "awaiting_approval" {
-				pending++
-			}
-		}
-		summary := map[string]int{"resources": len(s.resources), "active_findings": active, "pending_approvals": pending, "environments": len(s.environments)}
-		s.mu.RUnlock()
-		writeJSON(w, r, 200, summary)
-	})
+	mux.HandleFunc("/api/v1/dashboard/summary", s.handleDashboardSummary)
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !applyCORSHeaders(w, r, allowedOrigins) {
