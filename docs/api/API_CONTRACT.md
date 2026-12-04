@@ -53,8 +53,13 @@ Pagination: `?page=1&page_size=25`. Resource listing defaults to 25 and enforces
 | GET | `/organisations/{id}` | Get organisation |
 | PATCH | `/organisations/{id}` | Update organisation |
 | GET | `/organisations/{id}/members` | List members |
-| POST | `/organisations/{id}/members` | Add/invite member |
-| PATCH | `/organisations/{id}/members/{memberId}` | Change role |
+| POST | `/organisations/{id}/members` | Add an existing account or issue an invitation |
+| PATCH | `/organisations/{id}/members/{memberId}` | Change a member's role |
+| POST | `/auth/accept-invite` | Accept a one-time invitation and establish a session |
+
+Only owners and administrators can manage members. They can assign `administrator`, `operator`, `approver`, or `viewer`; only an owner can grant the `owner` role. A member cannot change their own role, and the final owner cannot be demoted.
+
+Adding an email for an existing active account adds or updates its membership immediately. A new email receives a one-time, seven-day invitation token in the response. The token is stored only as a hash and should be shared out-of-band; Bricklayer does not send email. The invitee submits the token, display name, and a 16–72 byte password to `/auth/accept-invite`; a session is created on acceptance.
 
 ## 4. Environments and inventory
 
@@ -235,6 +240,27 @@ The action registry must validate the action schema, OS compatibility, permitted
 {
   "plan_version": 1,
   "comment": "Reviewed and approved."
+}
+```
+
+### Add or invite an organisation member
+
+```json
+{
+  "email": "operator@example.com",
+  "role": "operator"
+}
+```
+
+For an unknown email, the response includes a one-time `token` and `expires_at`; do not log or persist the plaintext token. For an existing active account, the membership is added or its role updated.
+
+### Accept an invitation
+
+```json
+{
+  "token": "one-time-token-from-the-administrator",
+  "display_name": "Infrastructure Operator",
+  "password": "a-unique-password-of-at-least-16-bytes"
 }
 ```
 

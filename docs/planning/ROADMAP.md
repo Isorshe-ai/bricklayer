@@ -28,9 +28,10 @@ Exit: a contributor can clone, configure and run the skeleton.
 - [ ] User model and authentication.
 - [ ] Secure browser sessions.
 - [ ] Organisation and membership.
-- [ ] RBAC.
+- [x] RBAC.
 - [ ] Environment CRUD.
-- [ ] Login and environment UI.
+- [x] Login and environment UI.
+- [x] Organisation member and role management with one-time invitation tokens.
 - [ ] Tenant isolation tests.
 
 Exit: users can securely manage an organisation and its environments.

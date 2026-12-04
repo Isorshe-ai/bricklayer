@@ -160,7 +160,7 @@ Acceptance:
 |---|---|---|
 | FR-001 | Organisation management | P0 |
 | FR-002 | Environment management | P0 |
-| FR-003 | User and role management | P0 |
+| FR-003 | User and role management, including organisation-scoped invitations | P0 |
 | FR-004 | Agent enrollment tokens | P0 |
 | FR-005 | SSH onboarding | P0 |
 | FR-006 | Agent onboarding | P0 |
