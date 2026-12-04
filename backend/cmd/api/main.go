@@ -645,10 +645,11 @@ func main() {
 		if !decode(w, r, &payload) {
 			return
 		}
-		var userID, hash, displayName string
+		payload.Email = strings.ToLower(strings.TrimSpace(payload.Email))
+		var userID, hash, displayName, storedEmail string
 		err := s.db.QueryRow(r.Context(),
-			`SELECT id::text,password_hash,display_name FROM users WHERE email=$1 AND active=true`,
-			strings.TrimSpace(payload.Email)).Scan(&userID, &hash, &displayName)
+			`SELECT id::text,password_hash,display_name,email FROM users WHERE lower(email)=$1 AND active=true`,
+			payload.Email).Scan(&userID, &hash, &displayName, &storedEmail)
 		if err != nil || bcrypt.CompareHashAndPassword([]byte(hash), []byte(payload.Password)) != nil {
 			writeError(w, r, http.StatusUnauthorized, "INVALID_CREDENTIALS", "Invalid email or password.", nil)
 			return
@@ -677,8 +678,8 @@ func main() {
 		}
 		secure := strings.EqualFold(os.Getenv("BRICKLAYER_COOKIE_SECURE"), "true")
 		http.SetCookie(w, &http.Cookie{Name: "bricklayer_session", Value: token, Path: "/", HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode, Expires: expires})
-		s.auditEvent(payload.Email, "auth.login", "user", userID, requestID(r), map[string]string{"organisation_id": organisationID})
-		writeJSON(w, r, http.StatusOK, AuthUser{ID: userID, Email: payload.Email, DisplayName: displayName, OrganisationID: organisationID, Role: role})
+		s.auditEvent(storedEmail, "auth.login", "user", userID, requestID(r), map[string]string{"organisation_id": organisationID})
+		writeJSON(w, r, http.StatusOK, AuthUser{ID: userID, Email: storedEmail, DisplayName: displayName, OrganisationID: organisationID, Role: role})
 	})
 	mux.HandleFunc("/api/v1/auth/logout", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -699,6 +700,115 @@ func main() {
 		if user, ok := s.requireAuth(w, r); ok {
 			writeJSON(w, r, http.StatusOK, user)
 		}
+	})
+	mux.HandleFunc("/api/v1/auth/accept-invite", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeError(w, r, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Method not allowed.", nil)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
+		var payload struct {
+			Token       string `json:"token"`
+			DisplayName string `json:"display_name"`
+			Password    string `json:"password"`
+		}
+		if !decode(w, r, &payload) {
+			return
+		}
+		payload.Token = strings.TrimSpace(payload.Token)
+		payload.DisplayName = strings.TrimSpace(payload.DisplayName)
+		if len(payload.Token) != 64 || payload.DisplayName == "" || len(payload.DisplayName) > 120 {
+			writeError(w, r, http.StatusBadRequest, "INVALID_INVITATION", "A valid invitation token and display name are required.", nil)
+			return
+		}
+		if err := validateInvitationPassword(payload.Password); err != nil {
+			writeError(w, r, http.StatusBadRequest, "INVALID_PASSWORD", err.Error(), nil)
+			return
+		}
+		passwordHash, err := bcrypt.GenerateFromPassword([]byte(payload.Password), bcrypt.DefaultCost)
+		if err != nil {
+			writeError(w, r, http.StatusInternalServerError, "PASSWORD_ERROR", "Unable to secure the account password.", nil)
+			return
+		}
+		sessionBytes := make([]byte, 32)
+		if _, err := rand.Read(sessionBytes); err != nil {
+			writeError(w, r, http.StatusInternalServerError, "SESSION_ERROR", "Unable to create a session.", nil)
+			return
+		}
+		sessionToken := fmt.Sprintf("%x", sessionBytes)
+		sessionExpiry := time.Now().UTC().Add(12 * time.Hour)
+
+		tx, err := s.db.Begin(r.Context())
+		if err != nil {
+			writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to accept invitation.", nil)
+			return
+		}
+		defer tx.Rollback(r.Context())
+		var inviteID, organisationID, inviteEmail, role string
+		err = tx.QueryRow(r.Context(),
+			`SELECT id::text,organisation_id::text,email,role
+			 FROM organisation_member_invites
+			 WHERE token_hash=$1 AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at>NOW()
+			 FOR UPDATE`,
+			sessionTokenHash(payload.Token)).Scan(&inviteID, &organisationID, &inviteEmail, &role)
+		if err != nil {
+			writeError(w, r, http.StatusUnauthorized, "INVALID_INVITATION", "Invitation is invalid, expired, revoked, or already used.", nil)
+			return
+		}
+		var existingUserID string
+		err = tx.QueryRow(r.Context(), `SELECT id::text FROM users WHERE lower(email)=$1`, inviteEmail).Scan(&existingUserID)
+		if err == nil {
+			writeError(w, r, http.StatusConflict, "ACCOUNT_EXISTS", "An account already exists for this invitation. Ask an administrator to add it to the organisation.", nil)
+			return
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to verify invitation account.", nil)
+			return
+		}
+		var userID string
+		err = tx.QueryRow(r.Context(),
+			`INSERT INTO users (email,password_hash,display_name) VALUES ($1,$2,$3) RETURNING id::text`,
+			inviteEmail, string(passwordHash), payload.DisplayName).Scan(&userID)
+		if err != nil {
+			writeError(w, r, http.StatusConflict, "ACCOUNT_CREATE_FAILED", "Unable to create the invited account.", nil)
+			return
+		}
+		if _, err := tx.Exec(r.Context(),
+			`INSERT INTO organisation_memberships (organisation_id,user_id,role) VALUES ($1,$2,$3)`,
+			organisationID, userID, role); err != nil {
+			writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to add the invited account to its organisation.", nil)
+			return
+		}
+		if _, err := tx.Exec(r.Context(),
+			`UPDATE organisation_member_invites SET accepted_at=NOW() WHERE id=$1`,
+			inviteID); err != nil {
+			writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to complete invitation.", nil)
+			return
+		}
+		if _, err := tx.Exec(r.Context(),
+			`UPDATE organisation_member_invites SET revoked_at=NOW()
+			 WHERE lower(email)=$1 AND accepted_at IS NULL AND revoked_at IS NULL`,
+			inviteEmail); err != nil {
+			writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to revoke duplicate invitations.", nil)
+			return
+		}
+		if _, err := tx.Exec(r.Context(),
+			`INSERT INTO sessions (user_id,organisation_id,token_hash,expires_at) VALUES ($1,$2,$3,$4)`,
+			userID, organisationID, sessionTokenHash(sessionToken), sessionExpiry); err != nil {
+			writeError(w, r, http.StatusInternalServerError, "SESSION_ERROR", "Unable to create a session.", nil)
+			return
+		}
+		if err := tx.Commit(r.Context()); err != nil {
+			writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to accept invitation.", nil)
+			return
+		}
+		secure := strings.EqualFold(os.Getenv("BRICKLAYER_COOKIE_SECURE"), "true")
+		http.SetCookie(w, &http.Cookie{Name: "bricklayer_session", Value: sessionToken, Path: "/", HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode, Expires: sessionExpiry})
+		s.auditEvent(inviteEmail, "organisation.invitation_accepted", "organisation", organisationID, requestID(r), map[string]string{"role": role})
+		writeJSON(w, r, http.StatusCreated, AuthUser{
+			ID: userID, Email: inviteEmail, DisplayName: payload.DisplayName,
+			OrganisationID: organisationID, Role: role,
+		})
 	})
 
 	mux.HandleFunc("/api/v1/agents/enrollment-tokens", func(w http.ResponseWriter, r *http.Request) {
@@ -1196,10 +1306,13 @@ func main() {
 			return
 		}
 		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-		if len(parts) < 5 || parts[4] != "members" {
+		if len(parts) < 5 || parts[0] != "api" || parts[1] != "v1" ||
+			parts[2] != "organisations" || (len(parts) != 5 && len(parts) != 6) ||
+			parts[4] != "members" {
 			writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "Organisation resource not found.", nil)
 			return
 		}
+		memberCollection := len(parts) == 5
 		organisationID := parts[3]
 		var authorisedRole string
 		err := s.db.QueryRow(r.Context(),
@@ -1211,6 +1324,10 @@ func main() {
 		}
 		switch r.Method {
 		case http.MethodGet:
+			if !memberCollection {
+				writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "Organisation member not found.", nil)
+				return
+			}
 			rows, err := s.db.Query(r.Context(),
 				`SELECT u.id::text,u.email,u.display_name,m.role
 				 FROM organisation_memberships m JOIN users u ON u.id=m.user_id
@@ -1230,12 +1347,22 @@ func main() {
 			out := make([]Member, 0)
 			for rows.Next() {
 				var member Member
-				if err := rows.Scan(&member.ID, &member.Email, &member.DisplayName, &member.Role); err == nil {
-					out = append(out, member)
+				if err := rows.Scan(&member.ID, &member.Email, &member.DisplayName, &member.Role); err != nil {
+					writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to read organisation members.", nil)
+					return
 				}
+				out = append(out, member)
+			}
+			if err := rows.Err(); err != nil {
+				writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to read organisation members.", nil)
+				return
 			}
 			writeJSON(w, r, http.StatusOK, out)
 		case http.MethodPost:
+			if !memberCollection {
+				writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "Organisation member not found.", nil)
+				return
+			}
 			if authorisedRole != "owner" && authorisedRole != "administrator" && authorisedRole != "admin" {
 				writeError(w, r, http.StatusForbidden, "FORBIDDEN", "Owner or administrator role required.", nil)
 				return
@@ -1247,26 +1374,233 @@ func main() {
 			if !decode(w, r, &payload) {
 				return
 			}
-			payload.Email = strings.TrimSpace(strings.ToLower(payload.Email))
-			if payload.Role != "owner" && payload.Role != "administrator" && payload.Role != "operator" && payload.Role != "viewer" {
-				writeError(w, r, http.StatusBadRequest, "INVALID_ROLE", "Role must be owner, administrator, operator, or viewer.", nil)
+			payload.Email, err = normalizeOrganisationEmail(payload.Email)
+			if err != nil {
+				writeError(w, r, http.StatusBadRequest, "INVALID_EMAIL", err.Error(), nil)
 				return
 			}
-			var memberID string
-			if err := s.db.QueryRow(r.Context(), `SELECT id::text FROM users WHERE email=$1`, payload.Email).Scan(&memberID); err != nil {
-				writeError(w, r, http.StatusNotFound, "USER_NOT_FOUND", "User does not exist.", nil)
+			if !validOrganisationRole(payload.Role) {
+				writeError(w, r, http.StatusBadRequest, "INVALID_ROLE", "Role must be owner, administrator, operator, approver, or viewer.", nil)
 				return
 			}
-			_, err := s.db.Exec(r.Context(),
-				`INSERT INTO organisation_memberships (organisation_id,user_id,role) VALUES ($1,$2,$3)
-				 ON CONFLICT (organisation_id,user_id) DO UPDATE SET role=EXCLUDED.role`,
-				organisationID, memberID, payload.Role)
+			if payload.Role == "owner" && authorisedRole != "owner" {
+				writeError(w, r, http.StatusForbidden, "OWNER_ROLE_REQUIRED", "Only an owner can grant the owner role.", nil)
+				return
+			}
+			tx, err := s.db.Begin(r.Context())
 			if err != nil {
 				writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to add organisation member.", nil)
 				return
 			}
-			s.auditEvent(user.Email, "organisation.member_changed", "organisation", organisationID, requestID(r), map[string]string{"member": payload.Email, "role": payload.Role})
+			defer tx.Rollback(r.Context())
+			var lockedOrganisationID string
+			if err := tx.QueryRow(r.Context(), `SELECT id::text FROM organisations WHERE id=$1 FOR UPDATE`, organisationID).Scan(&lockedOrganisationID); err != nil {
+				writeError(w, r, http.StatusNotFound, "ORGANISATION_NOT_FOUND", "Organisation not found.", nil)
+				return
+			}
+			err = tx.QueryRow(r.Context(),
+				`SELECT role FROM organisation_memberships WHERE organisation_id=$1 AND user_id=$2 FOR UPDATE`,
+				organisationID, user.ID).Scan(&authorisedRole)
+			if err != nil || (authorisedRole != "owner" && authorisedRole != "administrator" && authorisedRole != "admin") {
+				writeError(w, r, http.StatusForbidden, "FORBIDDEN", "Owner or administrator role required.", nil)
+				return
+			}
+			if payload.Role == "owner" && authorisedRole != "owner" {
+				writeError(w, r, http.StatusForbidden, "OWNER_ROLE_REQUIRED", "Only an owner can grant the owner role.", nil)
+				return
+			}
+			var memberID string
+			var active bool
+			err = tx.QueryRow(r.Context(), `SELECT id::text,active FROM users WHERE lower(email)=$1`, payload.Email).Scan(&memberID, &active)
+			if errors.Is(err, pgx.ErrNoRows) {
+				tokenBytes := make([]byte, 32)
+				if _, err := rand.Read(tokenBytes); err != nil {
+					writeError(w, r, http.StatusInternalServerError, "INVITATION_ERROR", "Unable to create an invitation.", nil)
+					return
+				}
+				token := fmt.Sprintf("%x", tokenBytes)
+				expiresAt := time.Now().UTC().Add(7 * 24 * time.Hour)
+				if _, err := tx.Exec(r.Context(),
+					`UPDATE organisation_member_invites SET revoked_at=NOW()
+					 WHERE organisation_id=$1 AND lower(email)=$2
+					   AND accepted_at IS NULL AND revoked_at IS NULL`,
+					organisationID, payload.Email); err != nil {
+					writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to replace the pending invitation.", nil)
+					return
+				}
+				var inviteID string
+				if err := tx.QueryRow(r.Context(),
+					`INSERT INTO organisation_member_invites (organisation_id,email,role,token_hash,expires_at,created_by)
+					 VALUES ($1,$2,$3,$4,$5,$6) RETURNING id::text`,
+					organisationID, payload.Email, payload.Role, sessionTokenHash(token), expiresAt, user.ID).Scan(&inviteID); err != nil {
+					writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to create an invitation.", nil)
+					return
+				}
+				if err := tx.Commit(r.Context()); err != nil {
+					writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to create an invitation.", nil)
+					return
+				}
+				s.auditEvent(user.Email, "organisation.member_invited", "organisation", organisationID, requestID(r), map[string]string{"email": payload.Email, "role": payload.Role})
+				writeJSON(w, r, http.StatusCreated, map[string]interface{}{
+					"invitation_id": inviteID, "email": payload.Email, "role": payload.Role,
+					"token": token, "expires_at": expiresAt,
+				})
+				return
+			}
+			if err != nil {
+				writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to find the member account.", nil)
+				return
+			}
+			if !active {
+				writeError(w, r, http.StatusConflict, "ACCOUNT_DISABLED", "The account is inactive and cannot be added.", nil)
+				return
+			}
+			if memberID == user.ID {
+				writeError(w, r, http.StatusConflict, "SELF_ROLE_CHANGE", "You cannot change your own organisation role.", nil)
+				return
+			}
+			var currentRole string
+			err = tx.QueryRow(r.Context(),
+				`SELECT role FROM organisation_memberships WHERE organisation_id=$1 AND user_id=$2 FOR UPDATE`,
+				organisationID, memberID).Scan(&currentRole)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to read the current member role.", nil)
+				return
+			}
+			if currentRole == "owner" && authorisedRole != "owner" {
+				writeError(w, r, http.StatusForbidden, "OWNER_ROLE_REQUIRED", "Only an owner can change an owner's role.", nil)
+				return
+			}
+			if currentRole == "owner" && payload.Role != "owner" {
+				var ownerCount int
+				if err := tx.QueryRow(r.Context(),
+					`SELECT count(*) FROM organisation_memberships WHERE organisation_id=$1 AND role='owner'`,
+					organisationID).Scan(&ownerCount); err != nil {
+					writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to verify owner membership.", nil)
+					return
+				}
+				if ownerCount <= 1 {
+					writeError(w, r, http.StatusConflict, "LAST_OWNER", "An organisation must retain at least one owner.", nil)
+					return
+				}
+			}
+			if _, err := tx.Exec(r.Context(),
+				`INSERT INTO organisation_memberships (organisation_id,user_id,role) VALUES ($1,$2,$3)
+				 ON CONFLICT (organisation_id,user_id) DO UPDATE SET role=EXCLUDED.role`,
+				organisationID, memberID, payload.Role); err != nil {
+				writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to add organisation member.", nil)
+				return
+			}
+			if _, err := tx.Exec(r.Context(),
+				`UPDATE organisation_member_invites SET revoked_at=NOW()
+				 WHERE organisation_id=$1 AND lower(email)=$2
+				   AND accepted_at IS NULL AND revoked_at IS NULL`,
+				organisationID, payload.Email); err != nil {
+				writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to revoke obsolete invitations.", nil)
+				return
+			}
+			if err := tx.Commit(r.Context()); err != nil {
+				writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to add organisation member.", nil)
+				return
+			}
+			s.auditEvent(user.Email, "organisation.member_changed", "organisation", organisationID, requestID(r), map[string]string{"email": payload.Email, "role": payload.Role})
 			writeJSON(w, r, http.StatusOK, map[string]string{"email": payload.Email, "role": payload.Role})
+		case http.MethodPatch:
+			if memberCollection {
+				writeError(w, r, http.StatusNotFound, "RESOURCE_NOT_FOUND", "Organisation member not found.", nil)
+				return
+			}
+			if authorisedRole != "owner" && authorisedRole != "administrator" && authorisedRole != "admin" {
+				writeError(w, r, http.StatusForbidden, "FORBIDDEN", "Owner or administrator role required.", nil)
+				return
+			}
+			var payload struct {
+				Role string `json:"role"`
+			}
+			if !decode(w, r, &payload) {
+				return
+			}
+			if !validOrganisationRole(payload.Role) {
+				writeError(w, r, http.StatusBadRequest, "INVALID_ROLE", "Role must be owner, administrator, operator, approver, or viewer.", nil)
+				return
+			}
+			if payload.Role == "owner" && authorisedRole != "owner" {
+				writeError(w, r, http.StatusForbidden, "OWNER_ROLE_REQUIRED", "Only an owner can grant the owner role.", nil)
+				return
+			}
+			memberID := parts[5]
+			if !validOrganisationMemberID(memberID) {
+				writeError(w, r, http.StatusBadRequest, "INVALID_MEMBER_ID", "Member ID must be a UUID.", nil)
+				return
+			}
+			if memberID == user.ID {
+				writeError(w, r, http.StatusConflict, "SELF_ROLE_CHANGE", "You cannot change your own organisation role.", nil)
+				return
+			}
+			tx, err := s.db.Begin(r.Context())
+			if err != nil {
+				writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to change member role.", nil)
+				return
+			}
+			defer tx.Rollback(r.Context())
+			var lockedOrganisationID string
+			if err := tx.QueryRow(r.Context(), `SELECT id::text FROM organisations WHERE id=$1 FOR UPDATE`, organisationID).Scan(&lockedOrganisationID); err != nil {
+				writeError(w, r, http.StatusNotFound, "ORGANISATION_NOT_FOUND", "Organisation not found.", nil)
+				return
+			}
+			err = tx.QueryRow(r.Context(),
+				`SELECT role FROM organisation_memberships WHERE organisation_id=$1 AND user_id=$2 FOR UPDATE`,
+				organisationID, user.ID).Scan(&authorisedRole)
+			if err != nil || (authorisedRole != "owner" && authorisedRole != "administrator" && authorisedRole != "admin") {
+				writeError(w, r, http.StatusForbidden, "FORBIDDEN", "Owner or administrator role required.", nil)
+				return
+			}
+			if payload.Role == "owner" && authorisedRole != "owner" {
+				writeError(w, r, http.StatusForbidden, "OWNER_ROLE_REQUIRED", "Only an owner can grant the owner role.", nil)
+				return
+			}
+			var currentRole, memberEmail string
+			err = tx.QueryRow(r.Context(),
+				`SELECT m.role,u.email FROM organisation_memberships m JOIN users u ON u.id=m.user_id
+				 WHERE m.organisation_id=$1 AND m.user_id=$2 FOR UPDATE OF m`,
+				organisationID, memberID).Scan(&currentRole, &memberEmail)
+			if errors.Is(err, pgx.ErrNoRows) {
+				writeError(w, r, http.StatusNotFound, "MEMBER_NOT_FOUND", "Organisation member not found.", nil)
+				return
+			}
+			if err != nil {
+				writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to read the current member role.", nil)
+				return
+			}
+			if currentRole == "owner" && authorisedRole != "owner" {
+				writeError(w, r, http.StatusForbidden, "OWNER_ROLE_REQUIRED", "Only an owner can change an owner's role.", nil)
+				return
+			}
+			if currentRole == "owner" && payload.Role != "owner" {
+				var ownerCount int
+				if err := tx.QueryRow(r.Context(),
+					`SELECT count(*) FROM organisation_memberships WHERE organisation_id=$1 AND role='owner'`,
+					organisationID).Scan(&ownerCount); err != nil {
+					writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to verify owner membership.", nil)
+					return
+				}
+				if ownerCount <= 1 {
+					writeError(w, r, http.StatusConflict, "LAST_OWNER", "An organisation must retain at least one owner.", nil)
+					return
+				}
+			}
+			if _, err := tx.Exec(r.Context(),
+				`UPDATE organisation_memberships SET role=$1 WHERE organisation_id=$2 AND user_id=$3`,
+				payload.Role, organisationID, memberID); err != nil {
+				writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to update member role.", nil)
+				return
+			}
+			if err := tx.Commit(r.Context()); err != nil {
+				writeError(w, r, http.StatusInternalServerError, "DATABASE_ERROR", "Unable to update member role.", nil)
+				return
+			}
+			s.auditEvent(user.Email, "organisation.member_role_updated", "organisation", organisationID, requestID(r), map[string]string{"email": memberEmail, "role": payload.Role})
+			writeJSON(w, r, http.StatusOK, map[string]string{"member_id": memberID, "email": memberEmail, "role": payload.Role})
 		default:
 			writeError(w, r, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Method not allowed.", nil)
 		}

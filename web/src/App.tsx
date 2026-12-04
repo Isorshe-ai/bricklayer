@@ -17,6 +17,7 @@ type Summary = {
   resources_by_discovery_method: DashboardBreakdown[]; recently_discovered: Resource[]
 }
 type AuthUser = { id:string; email:string; display_name:string; organisation_id:string; role:string }
+type OrganisationMember = { id:string; email:string; display_name:string; role:string }
 type Environment = { id:string; name:string; slug:string; environment_type:string }
 type Agent = { id:string; name:string; agent_version:string; status:string; last_seen_at:string; resource_id:string }
 type DiscoveryJob = { id:string; discovery_method:string; status:string; resource_id?:string; error_summary?:string; created_at:string }
@@ -107,6 +108,15 @@ function App() {
   const [ansibleVerificationPath,setAnsibleVerificationPath] = useState('/opt/bricklayer/playbooks/ssh-disable-password-auth.verify.yml')
   const [ansibleRuntimePath,setAnsibleRuntimePath] = useState('')
   const [ansibleTimeout,setAnsibleTimeout] = useState('300')
+  const [members,setMembers] = useState<OrganisationMember[]>([])
+  const [memberEmail,setMemberEmail] = useState('')
+  const [memberRole,setMemberRole] = useState('operator')
+  const [memberRoleSelections,setMemberRoleSelections] = useState<Record<string,string>>({})
+  const [issuedInvite,setIssuedInvite] = useState<{email:string;role:string;token:string;expires_at:string}|null>(null)
+  const [acceptInviteMode,setAcceptInviteMode] = useState(false)
+  const [inviteToken,setInviteToken] = useState('')
+  const [inviteDisplayName,setInviteDisplayName] = useState('')
+  const [invitePassword,setInvitePassword] = useState('')
   const [auditEvents,setAuditEvents] = useState<AuditEvent[]>([])
   const [auditSearch,setAuditSearch] = useState('')
   const [executionKeys,setExecutionKeys] = useState<Record<string,string>>({})
@@ -130,17 +140,20 @@ function App() {
     try {
       const user=await api<AuthUser>('/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email,password})})
       setAuthUser(user); setPassword(''); setMessage('')
-      await refresh()
+      await refresh(user.organisation_id)
     } catch(error){setMessage(error instanceof Error?error.message:'Login failed')}
   }
 
   const logout = async () => {
     await api('/auth/logout',{method:'POST'})
     setAuthUser(null)
+    setMembers([])
+    setMemberRoleSelections({})
   }
 
-  const refresh = async () => {
-    const [nextSummary,nextFindings,nextAgents,nextJobs,nextPolicies,nextBaselines,nextPlans,nextExecutions,nextEnvironments,nextAuditEvents,nextAnsibleAdapters] = await Promise.all([
+  const refresh = async (organisationID=authUser?.organisation_id) => {
+    if(!organisationID) throw new Error('An organisation is required to refresh data')
+    const [nextSummary,nextFindings,nextAgents,nextJobs,nextPolicies,nextBaselines,nextPlans,nextExecutions,nextEnvironments,nextAuditEvents,nextAnsibleAdapters,nextMembers] = await Promise.all([
       api<Summary>('/dashboard/summary'),
       api<Finding[]>('/findings'),
       api<Agent[]>('/agents'),
@@ -152,10 +165,13 @@ function App() {
       api<Environment[]>('/environments'),
       api<AuditEvent[]>('/audit-events'),
       api<AnsibleAdapter[]>('/ansible/adapters'),
+      api<OrganisationMember[]>(`/organisations/${organisationID}/members`),
     ])
     setSummary(nextSummary); setFindings(nextFindings); setAgents(nextAgents); setJobs(nextJobs); setPolicies(nextPolicies); setBaselines(nextBaselines); setPlans(nextPlans); setExecutions(nextExecutions)
     setAuditEvents(nextAuditEvents)
     setAnsibleAdapters(nextAnsibleAdapters)
+    setMembers(nextMembers)
+    setMemberRoleSelections(Object.fromEntries(nextMembers.map(member=>[member.id,member.role])))
     setSelectedAnsibleAdapter(current=>nextAnsibleAdapters.some(adapter=>adapter.id===current&&adapter.active)?current:(nextAnsibleAdapters.find(adapter=>adapter.active)?.id ?? ''))
     setEnvironments(nextEnvironments)
     setSelectedEnvironment(current=>nextEnvironments.some(environment=>environment.id===current)?current:(nextEnvironments[0]?.id ?? ''))
@@ -163,7 +179,7 @@ function App() {
   }
   useEffect(()=>{
     api<AuthUser>('/auth/me')
-      .then(user=>{setAuthUser(user); setAuthChecked(true); refresh().catch(()=>setMessage('API unavailable'))})
+      .then(user=>{setAuthUser(user); setAuthChecked(true); refresh(user.organisation_id).catch(()=>setMessage('API unavailable'))})
       .catch(()=>{setAuthUser(null); setAuthChecked(true)})
   },[])
 
@@ -261,6 +277,59 @@ function App() {
     } catch(error){setMessage(error instanceof Error?error.message:'Unable to register Ansible playbooks')}
   }
 
+  const addOrganisationMember = async (event:React.FormEvent) => {
+    event.preventDefault()
+    if(!authUser) return
+    try {
+      const result=await api<{email:string;role:string;token?:string;expires_at?:string}>(`/organisations/${authUser.organisation_id}/members`,{
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({email:memberEmail,role:memberRole}),
+      })
+      setMemberEmail('')
+      if(result.token&&result.expires_at){
+        setIssuedInvite({email:result.email,role:result.role,token:result.token,expires_at:result.expires_at})
+        setMessage('Invitation created. Copy the one-time token and share it through your trusted channel.')
+      } else {
+        setIssuedInvite(null)
+        setMessage(`Added ${result.email} as ${result.role}`)
+      }
+      await refresh(authUser.organisation_id)
+    } catch(error){setMessage(error instanceof Error?error.message:'Unable to add organisation member')}
+  }
+
+  const updateMemberRole = async (member:OrganisationMember) => {
+    if(!authUser) return
+    const role=memberRoleSelections[member.id] ?? member.role
+    try {
+      await api(`/organisations/${authUser.organisation_id}/members/${member.id}`,{
+        method:'PATCH',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({role}),
+      })
+      setMessage(`Updated ${member.email} to ${role}`)
+      await refresh(authUser.organisation_id)
+    } catch(error){setMessage(error instanceof Error?error.message:'Unable to update member role')}
+  }
+
+  const acceptInvitation = async (event:React.FormEvent) => {
+    event.preventDefault()
+    try {
+      const user=await api<AuthUser>('/auth/accept-invite',{
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({token:inviteToken,display_name:inviteDisplayName,password:invitePassword}),
+      })
+      setAuthUser(user)
+      setAuthChecked(true)
+      setInviteToken('')
+      setInviteDisplayName('')
+      setInvitePassword('')
+      setMessage('Invitation accepted')
+      await refresh(user.organisation_id)
+    } catch(error){setMessage(error instanceof Error?error.message:'Unable to accept invitation')}
+  }
+
   const createEnrollmentToken = async () => {
     try {
       const enrollment=await api<{token:string}>('/agents/enrollment-tokens',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({environment_id:'00000000-0000-0000-0000-000000000002',expires_in_seconds:3600})})
@@ -316,6 +385,10 @@ function App() {
   ]
   const activeAnsibleAdapters=ansibleAdapters.filter(adapter=>adapter.active)
   const canCreateRemediation=['owner','administrator','operator','admin'].includes(authUser?.role ?? '')
+  const canManageMembers=['owner','administrator','admin'].includes(authUser?.role ?? '')
+  const memberRoles=authUser?.role==='owner'
+    ?['owner','administrator','operator','approver','viewer']
+    :['administrator','operator','approver','viewer']
   const auditQuery=auditSearch.trim().toLowerCase()
   const visibleAuditEvents=auditEvents.filter(event=>!auditQuery||
     [event.actor,event.action,event.target_type,event.target_id,event.correlation_id,formatObservation(event.metadata)]
@@ -331,14 +404,23 @@ function App() {
         <div className="login-card">
           <div className="brand login-brand"><span>B</span><strong>Bricklayer</strong></div>
           <p className="eyebrow">Self-hosted operations</p>
-          <h1>Sign in</h1>
+          <h1>{acceptInviteMode?'Accept invitation':'Sign in'}</h1>
           {message && <div className="notice">{message}</div>}
-          <form onSubmit={login}>
-            <label>Email<input type="email" value={email} onChange={e=>setEmail(e.target.value)} required /></label>
-            <label>Password<input type="password" value={password} onChange={e=>setPassword(e.target.value)} required /></label>
-            <button className="primary" type="submit">Sign in</button>
-          </form>
-          <small>Sign in with the owner account created from your deployment configuration.</small>
+          {acceptInviteMode?<form onSubmit={acceptInvitation}>
+            <label>One-time invitation token<input value={inviteToken} onChange={event=>setInviteToken(event.target.value)} autoComplete="off" required /></label>
+            <label>Display name<input value={inviteDisplayName} onChange={event=>setInviteDisplayName(event.target.value)} maxLength={120} required /></label>
+            <label>Password (16–72 bytes)<input type="password" value={invitePassword} onChange={event=>setInvitePassword(event.target.value)} minLength={16} maxLength={72} autoComplete="new-password" required /></label>
+            <button className="primary" type="submit">Accept invitation</button>
+            <button type="button" onClick={()=>{setAcceptInviteMode(false);setMessage('')}}>Back to sign in</button>
+          </form>:<>
+            <form onSubmit={login}>
+              <label>Email<input type="email" value={email} onChange={e=>setEmail(e.target.value)} required /></label>
+              <label>Password<input type="password" value={password} onChange={e=>setPassword(e.target.value)} required /></label>
+              <button className="primary" type="submit">Sign in</button>
+            </form>
+            <button type="button" onClick={()=>{setAcceptInviteMode(true);setMessage('')}}>Accept an invitation</button>
+            <small>Sign in with your organisation account or accept a one-time invitation token.</small>
+          </>}
         </div>
       </div>
     )
@@ -348,7 +430,7 @@ function App() {
     <div className="app-shell">
       <aside>
         <div className="brand"><span>B</span><strong>Bricklayer</strong></div>
-        <nav><button onClick={()=>navigateTo('overview')}>Overview</button><button onClick={()=>navigateTo('infrastructure')}>Infrastructure</button><button onClick={()=>navigateTo('findings')}>Findings</button><button onClick={()=>navigateTo('remediation')}>Remediation</button><button onClick={()=>navigateTo('audit')}>Audit history</button></nav>
+        <nav><button onClick={()=>navigateTo('overview')}>Overview</button><button onClick={()=>navigateTo('infrastructure')}>Infrastructure</button><button onClick={()=>navigateTo('findings')}>Findings</button><button onClick={()=>navigateTo('remediation')}>Remediation</button>{canManageMembers&&<button onClick={()=>navigateTo('team')}>Team access</button>}<button onClick={()=>navigateTo('audit')}>Audit history</button></nav>
       </aside>
       <main id="overview">
         <header><div><p className="eyebrow">Operations intelligence</p><h1>Infrastructure posture</h1></div><div className="header-actions"><span className="live-dot">Control plane live</span><button className="profile" onClick={()=>refresh().catch(error=>setMessage(error instanceof Error?error.message:'Unable to refresh data'))}>Refresh data</button><button className="profile" onClick={logout}>{authUser.display_name || authUser.email} · Sign out</button></div></header>
@@ -464,6 +546,29 @@ function App() {
             {ansibleAdapters.length===0?<p className="empty">No Ansible adapters registered.</p>:ansibleAdapters.map(adapter=><div className="resource" key={adapter.id}><div><strong>{adapter.name}</strong><small>{adapter.active?'active':'inactive'} · {adapter.timeout_seconds}s · {adapter.runtime_path}</small></div></div>)}
           </article>}
         </section>
+        {canManageMembers&&<section className="grid" id="team">
+          <article className="panel">
+            <div className="panel-title"><div><p className="eyebrow">Organisation access</p><h2>Add or invite a member</h2></div></div>
+            <form onSubmit={addOrganisationMember}>
+              <label>Email<input type="email" value={memberEmail} onChange={event=>setMemberEmail(event.target.value)} autoComplete="email" required /></label>
+              <label>Role<select value={memberRole} onChange={event=>setMemberRole(event.target.value)}>{memberRoles.map(role=><option key={role} value={role}>{role}</option>)}</select></label>
+              <small>Existing accounts are added immediately. New email addresses receive a one-time invitation token, valid for seven days. Share it through a trusted channel; Bricklayer does not send email.</small>
+              <button className="primary" type="submit">Add or invite member</button>
+            </form>
+            {issuedInvite&&<div className="token-box"><span>One-time invitation for {issuedInvite.email} · {issuedInvite.role} · expires {new Date(issuedInvite.expires_at).toLocaleString()}</span><code>{issuedInvite.token}</code><small>This token is shown only once. Copy it now and share it securely.</small></div>}
+          </article>
+          <article className="panel">
+            <div className="panel-title"><div><p className="eyebrow">Organisation members</p><h2>Users and roles</h2></div></div>
+            {members.length===0?<p className="empty">No organisation members.</p>:members.map(member=><div className="resource" key={member.id}>
+              <div><strong>{member.display_name||member.email}</strong><small>{member.email} · {member.role}</small></div>
+              <div className="resource-actions">
+                <select aria-label={`Role for ${member.email}`} value={memberRoleSelections[member.id]??member.role} disabled={member.id===authUser.id} onChange={event=>setMemberRoleSelections(current=>({...current,[member.id]:event.target.value}))}>{memberRoles.map(role=><option key={role} value={role}>{role}</option>)}</select>
+                <button disabled={member.id===authUser.id||memberRoleSelections[member.id]===member.role} onClick={()=>updateMemberRole(member)}>Save role</button>
+              </div>
+            </div>)}
+            <small>At least one owner must remain. You cannot change your own role.</small>
+          </article>
+        </section>}
         <section className="panel findings" id="findings">
           <div className="panel-title"><div><p className="eyebrow">Security posture</p><h2>Findings</h2></div></div>
           {activeAnsibleAdapters.length>0&&<label>Ansible adapter<select value={selectedAnsibleAdapter} onChange={event=>setSelectedAnsibleAdapter(event.target.value)}>{activeAnsibleAdapters.map(adapter=><option key={adapter.id} value={adapter.id}>{adapter.name}</option>)}</select></label>}

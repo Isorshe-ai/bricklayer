@@ -74,6 +74,10 @@ Create a baseline:
 
 Use `POST /api/v1/baselines` to create one; omit `environment_id` to apply it to all environments. Evaluate a resource with `POST /api/v1/policies/evaluate` and `{"resource_id":"<resource-uuid>"}`. Repeated evaluations update existing findings instead of creating duplicates. Operators can acknowledge findings through `PATCH /api/v1/findings/{id}`. Policy authoring and operators beyond `equals` are not yet supported.
 
+### User and role management
+
+Owners and administrators can manage organisation members from the Team access panel. Adding an existing active account updates its membership immediately; inviting a new email creates a one-time token that is shown only once and expires after seven days. Share it through a trusted channel because Bricklayer does not send email. Invitees accept it from the sign-in screen and set their own 16–72 byte password. Only an owner can grant the owner role, users cannot change their own role, and the last owner cannot be demoted.
+
 ### Remediation
 
 The control plane provides:
